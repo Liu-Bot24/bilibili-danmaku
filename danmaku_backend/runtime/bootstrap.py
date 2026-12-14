@@ -5,6 +5,7 @@ import pwd
 from pathlib import Path
 
 from danmaku_backend.settings import (
+    COMMENT_DIR,
     DOWNLOAD_DIR,
     REPORT_ARCHIVE_DIR,
     REPORT_DIR,
@@ -16,7 +17,7 @@ from danmaku_backend.settings import (
 
 
 def ensure_directories() -> None:
-    for directory in (DOWNLOAD_DIR, SUBTITLE_DIR, REPORT_DIR, REPORT_ARCHIVE_DIR, STATIC_DIR, TEMPLATE_DIR, STATE_DIR):
+    for directory in (DOWNLOAD_DIR, SUBTITLE_DIR, COMMENT_DIR, REPORT_DIR, REPORT_ARCHIVE_DIR, STATIC_DIR, TEMPLATE_DIR, STATE_DIR):
         path = Path(directory)
         path.mkdir(parents=True, exist_ok=True)
         try:

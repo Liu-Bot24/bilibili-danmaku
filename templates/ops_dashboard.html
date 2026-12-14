@@ -1,11 +1,11 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="{{ site_theme() }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex,nofollow,noarchive">
   <title>运营看板｜小刘BOT danmuku</title>
-  <script src="{{ url_for('static', filename='vendor/echarts.min.js', v='20260430ops2') }}"></script>
+  <script>const opsChartsReady = new Promise((resolve, reject) => { const script = document.createElement("script"); script.src = "{{ url_for('static', filename='vendor/echarts.min.js', v='20260430ops2') }}"; script.async = true; script.onload = resolve; script.onerror = () => reject(new Error("图表组件加载失败")); document.head.appendChild(script); });</script>
   <style>
     :root {
       --bg: #f6f7f8;
@@ -106,6 +106,9 @@
       font-size: 12px;
     }
 
+    .section-head p.basis-note { color: var(--amber); }
+    .ip-filter { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); border-radius: 8px; padding: 0 8px; background: #fff; min-height: 34px; white-space: nowrap; cursor: pointer; }
+    .ip-filter input { width: 16px; height: 16px; accent-color: var(--accent); }
     .range-controls {
       display: flex;
       align-items: center;
@@ -116,7 +119,7 @@
 
     .rangebar,
     .date-range,
-    .admin-filter {
+    .site-filter {
       display: flex;
       align-items: center;
       justify-content: center;
@@ -125,6 +128,7 @@
     }
 
     .rangebar button,
+    .site-filter button,
     .date-range input,
     .date-apply,
     .refresh-button {
@@ -139,6 +143,7 @@
     }
 
     .rangebar button:hover,
+    .site-filter button:hover,
     .date-range input:hover,
     .date-apply:hover,
     .refresh-button:hover {
@@ -151,6 +156,12 @@
       color: #fff;
     }
 
+    .site-filter button.active {
+      border-color: var(--ink);
+      background: var(--ink);
+      color: #fff;
+    }
+
     .date-range input {
       width: 132px;
       color: var(--ink);
@@ -159,57 +170,6 @@
     .date-range span {
       color: var(--muted);
       font-size: 12px;
-    }
-
-    .admin-filter {
-      padding: 4px 6px 4px 10px;
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      background: var(--panel);
-    }
-
-    .admin-filter label {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      color: var(--ink);
-      font-size: 12px;
-      white-space: nowrap;
-      cursor: pointer;
-    }
-
-    .admin-filter input[type="checkbox"] {
-      width: 14px;
-      height: 14px;
-      accent-color: var(--accent);
-    }
-
-    .admin-filter input[type="text"] {
-      width: 136px;
-      min-height: 28px;
-      border: 0;
-      border-left: 1px solid var(--line-soft);
-      padding: 0 8px;
-      background: transparent;
-      color: var(--ink);
-      font: inherit;
-      font-size: 12px;
-      outline: none;
-    }
-
-    .admin-filter button {
-      min-height: 28px;
-      padding: 0 9px;
-      border: 1px solid var(--line);
-      border-radius: 7px;
-      background: #fbfcfd;
-      color: var(--muted);
-      cursor: pointer;
-    }
-
-    .admin-filter button:hover {
-      border-color: rgba(0, 152, 200, 0.45);
-      color: var(--accent);
     }
 
     .freshness {
@@ -501,6 +461,14 @@
       overflow-x: auto;
     }
 
+    .compact-table-wrap {
+      border-top: 1px solid var(--line-soft);
+    }
+
+    .token-detail-table {
+      border-top: 1px solid var(--line-soft);
+    }
+
     table {
       width: 100%;
       border-collapse: collapse;
@@ -609,9 +577,311 @@
       background: rgba(189, 57, 48, 0.07);
     }
 
+    .quality-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      border-bottom: 1px solid var(--line-soft);
+    }
+
+    .quality-item {
+      padding: 12px 16px;
+      border-right: 1px solid var(--line-soft);
+      min-width: 0;
+    }
+
+    .quality-item:last-child {
+      border-right: 0;
+    }
+
+    .quality-item span {
+      display: block;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .quality-item strong {
+      display: block;
+      margin-top: 4px;
+      font-size: 20px;
+      font-weight: 760;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .quality-item small {
+      display: block;
+      color: var(--muted);
+      font-size: 11px;
+      margin-top: 2px;
+    }
+
+    .quality-item.is-warn strong {
+      color: var(--red);
+    }
+
+    .funnel {
+      display: grid;
+      gap: 10px;
+      padding: 16px;
+    }
+
+    .funnel-row {
+      display: grid;
+      grid-template-columns: 112px minmax(0, 1fr) 128px;
+      gap: 12px;
+      align-items: center;
+      font-size: 13px;
+    }
+
+    .funnel-name {
+      color: var(--muted);
+    }
+
+    .funnel-bar {
+      position: relative;
+      height: 28px;
+      border-radius: 6px;
+      background: var(--panel-soft);
+      overflow: hidden;
+    }
+
+    .funnel-bar i {
+      position: absolute;
+      inset: 0 auto 0 0;
+      border-radius: 6px;
+      background: var(--accent-soft);
+      border-right: 2px solid var(--accent);
+    }
+
+    .funnel-bar b {
+      position: absolute;
+      left: 10px;
+      top: 50%;
+      transform: translateY(-50%);
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .funnel-bar em {
+      font-style: normal;
+      font-weight: 400;
+      color: var(--muted);
+      margin-left: 6px;
+    }
+
+    .funnel-rate {
+      text-align: right;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .funnel-rate strong {
+      color: var(--ink);
+    }
+
+    .funnel-row.is-low .funnel-rate strong {
+      color: var(--red);
+    }
+
+    .path-chart {
+      height: 420px;
+      min-height: 420px;
+    }
+
+    .path-tables {
+      border-top: 1px solid var(--line-soft);
+      gap: 0;
+    }
+
+    .path-tables .table-wrap + .table-wrap {
+      border-left: 1px solid var(--line-soft);
+    }
+
+    .step-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      align-items: center;
+    }
+
+    .step-chip {
+      display: inline-flex;
+      align-items: center;
+      min-height: 22px;
+      padding: 0 7px;
+      border-radius: 6px;
+      background: var(--panel-soft);
+      color: var(--muted);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+
+    .step-chip.ok { background: rgba(19, 138, 91, 0.11); color: var(--green); }
+    .step-chip.ai { background: rgba(105, 85, 184, 0.11); color: var(--violet); }
+    .step-chip.bad { background: rgba(189, 57, 48, 0.11); color: var(--red); }
+    .step-chip.go { background: var(--accent-soft); color: var(--accent); }
+
+    .trace-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1.45fr) minmax(320px, 1fr);
+      min-height: 420px;
+    }
+
+    .trace-list {
+      max-height: 560px;
+      overflow: auto;
+    }
+
+    .trace-list tr {
+      cursor: pointer;
+    }
+
+    .trace-list td {
+      vertical-align: top;
+    }
+
+    .trace-path {
+      min-width: 260px;
+    }
+
+    .trace-videos {
+      margin-top: 6px;
+      color: var(--muted);
+      font-size: 12px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 420px;
+    }
+
+    .trace-list tbody tr:hover,
+    .trace-list tbody tr.active {
+      background: var(--panel-soft);
+    }
+
+    .trace-detail {
+      border-left: 1px solid var(--line);
+      padding: 16px 18px;
+      max-height: 560px;
+      overflow: auto;
+      min-width: 0;
+    }
+
+    .trace-head {
+      margin-bottom: 12px;
+    }
+
+    .trace-head strong {
+      display: block;
+      font-size: 15px;
+    }
+
+    .trace-head span {
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .timeline {
+      list-style: none;
+      margin: 0;
+      padding: 0 0 0 14px;
+      border-left: 2px solid var(--line);
+    }
+
+    .timeline li {
+      position: relative;
+      padding: 0 0 12px 12px;
+      font-size: 13px;
+    }
+
+    .timeline li::before {
+      content: "";
+      position: absolute;
+      left: -20px;
+      top: 4px;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #fff;
+      border: 2px solid var(--accent);
+    }
+
+    .timeline li.bad::before { border-color: var(--red); }
+    .timeline li.ok::before { border-color: var(--green); }
+    .timeline li.ai::before { border-color: var(--violet); }
+
+    .timeline time {
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      margin-right: 8px;
+    }
+
+    .timeline .detail {
+      display: block;
+      color: var(--muted);
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+
+    .trace-sub {
+      margin: 16px 0 6px;
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .profile-bars {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+      padding: 4px 16px 16px;
+    }
+
+    .profile-bars h4 {
+      margin: 0 0 8px;
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 650;
+    }
+
+    .bar-line {
+      display: grid;
+      grid-template-columns: 78px minmax(0, 1fr) 42px;
+      gap: 6px;
+      align-items: center;
+      font-size: 12px;
+      margin-bottom: 6px;
+    }
+
+    .bar-line i {
+      display: block;
+      height: 8px;
+      border-radius: 4px;
+      background: var(--accent);
+      opacity: 0.75;
+    }
+
+    .bar-line span:last-child {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      color: var(--muted);
+    }
+
+    .heat-chart {
+      height: 300px;
+      min-height: 300px;
+    }
+
     @media (max-width: 1180px) {
       .kpi-grid {
         grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+
+      .trace-layout {
+        grid-template-columns: 1fr;
+      }
+
+      .trace-detail {
+        border-left: 0;
+        border-top: 1px solid var(--line);
       }
 
       .two-grid,
@@ -631,6 +901,29 @@
     }
 
     @media (max-width: 760px) {
+      .quality-strip {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .quality-item:nth-child(2) {
+        border-right: 0;
+      }
+
+      .profile-bars {
+        grid-template-columns: 1fr;
+      }
+
+      .funnel-row {
+        grid-template-columns: 84px minmax(0, 1fr) 96px;
+        gap: 8px;
+        font-size: 12px;
+      }
+
+      .path-tables .table-wrap + .table-wrap {
+        border-left: 0;
+        border-top: 1px solid var(--line-soft);
+      }
+
       .topbar {
         position: relative;
         min-height: auto;
@@ -669,7 +962,22 @@
         min-height: 280px;
       }
     }
+
+    .ops-insights p { margin: 12px 16px; color: #66727d; font-size: 12px; line-height: 1.7; }
+    .ops-insights .panel-head { flex-wrap: wrap; gap: 12px; }
+    .ops-insights .panel-head > div { flex: 1 1 240px; min-width: 0; }
+    .ops-insights select, .ops-insights input { max-width: 100%; border: 1px solid #dfe6ea; border-radius: 8px; padding: 8px 10px; color: #334155; background: #fff; font: inherit; }
+    .ops-insights .table-wrap { width: 100%; overflow-x: auto; }
+    .ops-insights table { min-width: 760px; }
+    .ops-insights details { margin: 14px 16px; }
+    .ops-insights summary { cursor: pointer; color: #426f86; }
+    .ops-insights .mini-grid { padding: 12px 16px; gap: 16px; }
+    .ops-insights .mini { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: #66727d; }
+    .ops-insights .mini strong { color: #334155; font-size: 20px; }
+    @media(max-width: 600px) { .ops-insights .panel-head > div { flex-basis: 100%; } #tokenTableHead + tbody { font-size: 12px; } .token-detail-table table { min-width: 760px; } }
+
   </style>
+  {% if site_theme() == 'b' %}<link rel="stylesheet" href="{{ asset_url('app/dashboard-theme-b.css') }}">{% endif %}
 </head>
 <body>
   <div class="shell">
@@ -689,20 +997,21 @@
           <button type="button" data-days="30" class="active">30天</button>
           <button type="button" data-days="90">90天</button>
         </div>
+        <div class="site-filter" role="group" aria-label="站点口径">
+          <button type="button" data-site="all" class="active">合并</button>
+          <button type="button" data-site="cn">中文</button>
+          <button type="button" data-site="en">英文</button>
+        </div>
         <div class="date-range" aria-label="自定义日期范围">
           <input type="date" id="startDate" aria-label="开始日期">
           <span>至</span>
           <input type="date" id="endDate" aria-label="结束日期">
           <button class="date-apply" type="button" id="applyDateButton">应用</button>
         </div>
-        <div class="admin-filter" aria-label="过滤管理员IP">
-          <label for="adminIpEnabled">
-            <input type="checkbox" id="adminIpEnabled">
-            过滤管理员IP
-          </label>
-          <input type="text" id="adminIpInput" inputmode="decimal" aria-label="管理员 IP">
-          <button type="button" id="adminIpApply">应用</button>
-        </div>
+        <label class="ip-filter">
+          <input id="excludeCurrentIp" type="checkbox" checked>
+          <span>自动排除当前访问 IP</span>
+        </label>
       </div>
       <div class="freshness">
         <span id="freshnessText">正在读取数据</span>
@@ -716,6 +1025,7 @@
           <div>
             <h1>范围概览</h1>
             <p id="scopeText">PV、UV去重与日UV累计已排除明显爬虫；Bot 流量单列统计。</p>
+            <p id="addressBasisNote" class="basis-note" hidden></p>
           </div>
         </div>
         <div class="grid kpi-grid" id="kpiGrid"></div>
@@ -731,6 +1041,85 @@
             </div>
           </div>
           <div id="trafficChart" class="chart"></div>
+        </div>
+      </section>
+
+      <section class="section grid two-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="heading-with-help">访问质量 <span class="help-tip" tabindex="0" aria-label="访问质量口径" data-tooltip="浏览器访问：执行了页面脚本的访问（30 分钟无操作或满 24 小时算新访问），自动化客户端不会产生。页面 PV 来自访问日志，按 User-Agent 排除明显爬虫，仍会混入伪装成浏览器的机房流量。">?</span></h3>
+              <span id="qualityScope">浏览器访问、页面 PV 与回访</span>
+            </div>
+          </div>
+          <div class="quality-strip" id="qualityStrip"></div>
+          <div id="qualityChart" class="chart small"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="heading-with-help">转化漏斗 <span class="help-tip" tabindex="0" aria-label="漏斗口径" data-tooltip="按不同网络标识（IP 派生）计数，不等于自然人。提交解析只统计按钮与回车，直接打开结果页链接自动解析的不计入。百分比为相对上一步。">?</span></h3>
+              <span>从进入到分享，每一步留下多少人</span>
+            </div>
+          </div>
+          <div class="funnel" id="funnelRows"></div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>用户路径</h3>
+              <span id="pathScope">每次浏览器访问内的操作顺序（连续相同步骤合并）</span>
+            </div>
+          </div>
+          <div id="pathChart" class="chart path-chart"></div>
+          <div class="grid two-grid path-tables">
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>完整路径（前 6 步）</th><th class="numeric">访问</th><th class="numeric">占比</th></tr></thead>
+                <tbody id="pathTable"></tbody>
+              </table>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>离开前的最后一步</th><th class="numeric">访问</th><th class="numeric">占比</th></tr></thead>
+                <tbody id="exitTable"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>访问溯源</h3>
+              <span id="visitScope">点击一次访问，查看它的完整时间线、解析结果与 AI 任务</span>
+            </div>
+            <div class="panel-tools">
+              <div class="segmented" role="group" aria-label="访问筛选">
+                <button type="button" data-visit-kind="all" class="active">全部</button>
+                <button type="button" data-visit-kind="ai">发起 AI</button>
+                <button type="button" data-visit-kind="failed">遇到失败</button>
+                <button type="button" data-visit-kind="search">搜索进入</button>
+                <button type="button" data-visit-kind="returning">回访</button>
+              </div>
+            </div>
+          </div>
+          <div class="trace-layout">
+            <div class="table-wrap trace-list">
+              <table>
+                <thead><tr><th>开始</th><th>来源 / 入口</th><th>路径与视频</th><th class="numeric">时长</th></tr></thead>
+                <tbody id="visitTable"></tbody>
+              </table>
+            </div>
+            <aside class="trace-detail" id="traceDetail">
+              <div class="empty">选择左侧一次访问查看时间线</div>
+            </aside>
+          </div>
         </div>
       </section>
 
@@ -777,7 +1166,7 @@
         <div class="panel">
           <div class="panel-head">
             <div>
-              <h3>页面入口</h3>
+              <h3>页面访问结构</h3>
               <span>主要页面访问</span>
             </div>
           </div>
@@ -785,6 +1174,30 @@
             <table>
               <thead><tr><th>页面</th><th class="numeric">PV</th><th class="numeric">UV去重</th><th class="numeric">日UV累计</th></tr></thead>
               <tbody id="pageTable"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>Token 消耗</h3>
+              <span id="tokenScopeText">每日模型调用 Token 消耗</span>
+            </div>
+            <div class="panel-tools">
+              <div class="segmented" role="group" aria-label="Token 消耗口径">
+                <button type="button" data-token-view="io" class="active">输入输出</button>
+                <button type="button" data-token-view="model">模型调用</button><button type="button" data-token-view="purpose">分析用途</button>
+              </div>
+            </div>
+          </div>
+          <div id="tokenChart" class="chart compact"></div>
+          <div class="table-wrap token-detail-table">
+            <table>
+              <thead id="tokenTableHead"></thead>
+              <tbody id="tokenDailyTable"></tbody>
             </table>
           </div>
         </div>
@@ -860,8 +1273,8 @@
         <div class="panel">
           <div class="panel-head">
             <div>
-              <h3>Bot 与蜘蛛来源</h3>
-              <span>按搜索引擎、AI 公司与脚本来源拆分</span>
+              <h3>搜索发现与 Bot</h3>
+              <span>搜索蜘蛛、AI Bot 与 robots/sitemap 等搜索资源访问</span>
             </div>
           </div>
           <div class="grid bot-chart-grid">
@@ -874,6 +1287,12 @@
               <tbody id="botTable"></tbody>
             </table>
           </div>
+          <div class="table-wrap compact-table-wrap">
+            <table>
+              <thead><tr><th>搜索资源</th><th class="numeric">抓取</th></tr></thead>
+              <tbody id="seoTable"></tbody>
+            </table>
+          </div>
         </div>
       </section>
 
@@ -881,8 +1300,8 @@
         <div class="panel">
           <div class="panel-head">
             <div>
-              <h3>技术健康</h3>
-              <span>状态码、接口错误率和 404 情况</span>
+              <h3>异常摘要</h3>
+              <span>只保留影响运营判断的错误请求概览</span>
             </div>
           </div>
           <div id="statusChart" class="chart small"></div>
@@ -913,53 +1332,161 @@
         <div class="panel">
           <div class="panel-head">
             <div>
-              <h3>AI 任务健康</h3>
-              <span>模型、通道、兜底结果与失败状态</span>
+              <h3>AI 任务摘要</h3>
+              <span>按任务类型汇总执行结果</span>
             </div>
           </div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>任务</th><th>模型/通道</th><th>结果</th><th class="numeric">数量</th></tr></thead>
+              <thead><tr><th>任务类型</th><th class="numeric">合计</th><th class="numeric">直接成功</th><th class="numeric">兜底成功</th><th class="numeric">失败</th></tr></thead>
               <tbody id="jobTable"></tbody>
             </table>
           </div>
         </div>
       </section>
+      <section class="section grid two-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>解析健康度</h3>
+              <span id="parseHealthScope">解析成功率、缓存命中、弹幕覆盖率与失败原因</span>
+            </div>
+          </div>
+          <div class="quality-strip" id="parseHealthStrip"></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>失败原因</th><th class="numeric">次数</th></tr></thead>
+              <tbody id="failureTable"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="heading-with-help">用户看到的问题 <span class="help-tip" tabindex="0" aria-label="口径" data-tooltip="页面在用户屏幕上显示错误时上报的事件，以及自主模型（浏览器直连）分析的成败；只上报原因类别，不含错误原文、API Key 或内容。">?</span></h3>
+              <span id="uiScope">页面实际展示给用户的失败与自主模型结果</span>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>事件</th><th class="numeric">次数</th></tr></thead>
+              <tbody id="uiEventTable"></tbody>
+            </table>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>事件 · 原因</th><th class="numeric">次数</th></tr></thead>
+              <tbody id="uiReasonTable"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="section grid two-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>视频画像</h3>
+              <span id="videoProfileScope">用户解析的是什么样的视频（按解析成功次数加权）</span>
+            </div>
+          </div>
+          <div id="videoTypeChart" class="chart small"></div>
+          <div class="profile-bars" id="profileBars"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>活跃时段</h3>
+              <span>星期 × 小时（北京时间）</span>
+            </div>
+            <div class="panel-tools">
+              <div class="segmented" role="group" aria-label="活跃时段口径">
+                <button type="button" data-heat="visits" class="active">浏览器访问</button>
+                <button type="button" data-heat="parses">解析成功</button>
+              </div>
+            </div>
+          </div>
+          <div id="heatmapChart" class="chart heat-chart"></div>
+        </div>
+      </section>
+
+      <section class="section"><div class="panel ops-insights">
+        <div class="panel-head"><div><h3>分析对象的功能组合</h3><span id="objectScope"></span></div>
+          <select id="objectView" aria-label="功能组合视图"><option value="combinations">组合汇总 · 前30</option><option value="by_bvid">按 BV · 前60</option></select></div>
+        <p>同站点、同 analysis_id 计一个分析对象；只组合所选期间记录的操作，不代表用户数或操作顺序。材料操作、AI 请求和分享操作均不等同于成功完成。</p>
+        <div class="table-wrap"><table><thead><tr><th>站点 / BV</th><th>材料操作</th><th>分析请求</th><th>模型方式</th><th>分享操作</th><th>对象数</th></tr></thead><tbody id="objectTable"></tbody></table></div>
+        <details><summary>查看未经合并的原始点击动作</summary><div class="table-wrap"><table><thead><tr><th>动作标识</th><th>显示名称</th><th>点击次数</th></tr></thead><tbody id="rawActionTable"></tbody></table></div></details>
+      </div></section>
+      <section class="section"><div class="panel ops-insights">
+        <div class="panel-head"><div><h3>访问来源与 AI 发起</h3><span id="acquisitionScope"></span></div></div>
+        <p>仅新增埋点覆盖的浏览器访问：同源浏览器共享短期随机标识，30分钟无操作或满24小时更新。按首次进入日期选取访问，并观察所选期间内 AI 发起；不是自然人数、成功率或历史转化漏斗。来源来自 Referer，可能缺失；博客内容及位置来自链接标记。</p>
+        <div class="table-wrap"><table><thead><tr><th>首次来源</th><th>入口</th><th>博客内容 / 位置</th><th>访问数</th><th>发起 AI 的访问</th><th>访问内发起比例</th></tr></thead><tbody id="acquisitionTable"></tbody></table></div>
+      </div></section>
+
     </main>
   </div>
 
   <script>
-    const DEFAULT_ADMIN_IP = '111.194.217.185';
-    const ADMIN_FILTER_STORAGE_KEY = 'opsDashboardAdminIpFilter';
+    const SITE_FILTER_STORAGE_KEY = 'opsDashboardSiteFilter';
     const state = {
       mode: 'days',
       days: 30,
+      site: localStorage.getItem(SITE_FILTER_STORAGE_KEY) || 'all',
       startDate: '',
       endDate: '',
-      filterAdminIp: true,
-      adminIp: DEFAULT_ADMIN_IP,
       behaviorMode: 'server',
       bvidMode: 'all',
+      tokenUsageView: 'io',
       data: null,
       charts: {},
       requestSeq: 0,
       abortController: null,
-      activeRequestKey: '',
-      responseCache: new Map(),
-      prefetches: new Map(),
-      prefetchStarted: false
+      activeRequestKey: ''
     };
-    const DASHBOARD_CACHE_MS = 2 * 60 * 1000;
+    if (!['all', 'cn', 'en'].includes(state.site)) {
+      state.site = 'all';
+    }
+    // The day nginx began logging the visitor's address (EdgeOne's EO-Connecting-IP) instead of
+    // the CDN node's. Earlier log lines cannot be corrected, and this day holds both kinds.
+    const VISITOR_ADDRESS_SINCE = '2026-11-12';
+    const ADDRESS_METRICS = ['uv', 'daily_uv_sum'];
+
+    function addressBasis(start, end) {
+      if (!start || !end) return '';
+      if (end < VISITOR_ADDRESS_SINCE) return 'node';
+      if (start > VISITOR_ADDRESS_SINCE) return 'visitor';
+      return 'mixed';
+    }
+
+    function addressBasisNote(meta) {
+      const basis = addressBasis(meta.range_start, meta.range_end);
+      if (basis === 'node') {
+        return `这段时间的访问日志记录的是 CDN 节点地址，UV、日UV 和地区来源按节点统计，不代表访客；${VISITOR_ADDRESS_SINCE} 起改按访客地址统计。`;
+      }
+      if (basis === 'mixed') {
+        return `访问日志自 ${VISITOR_ADDRESS_SINCE} 起记录访客地址，此前记录的是 CDN 节点地址：UV、日UV 和地区来源在该日前后不可比较，区间 UV去重 为两种地址混合；${VISITOR_ADDRESS_SINCE} 当天两种口径并存。`;
+      }
+      return '';
+    }
+
+    function addressComparable(meta) {
+      const previous = meta.comparison || {};
+      if (!previous.available) return true;
+      const current = addressBasis(meta.range_start, meta.range_end);
+      return current !== 'mixed' && current === addressBasis(previous.range_start, previous.range_end);
+    }
+
     const palette = ['#0098c8', '#138a5b', '#a86f16', '#6955b8', '#bd3930', '#4d6f87', '#20262c', '#7b8791'];
     const KPI_HELP = {
       pv: '排除明显 Bot 后的页面访问次数；同一访客多次打开或刷新会重复计入。',
-      uv: '当前筛选范围内按访客去重的 UV；30 天内同一访客只计一次，用来看真实用户规模。',
+      uv: '当前筛选范围按 IP 哈希去重的估算访客标识；共享网络和地址变化会影响结果，不等于自然人数。',
       daily_uv_sum: '把每天的 UV 相加；同一访客跨天访问会重复计入，用来看每日活跃热度。',
       artifact_success: '成功生成弹幕结果的次数；对应用户提交 BV 后拿到可用结果。',
       button_clicks: '前端埋点记录到的按钮或链接点击次数；只覆盖埋点上线后的真实点击。',
       builtin_ai_calls: '内置 AI 分析接口的调用次数，来自访问日志。一次 AI 任务可能会触发多次接口调用、重试或分段处理，所以它通常不等于 AI 任务数。',
       custom_ai_calls: '用户使用自主模型配置发起 AI 分析接口的调用次数，来自访问日志。',
       analysis_jobs: '后台任务表里创建的 AI 分析任务数；更接近一次完整分析流程。一个任务可能对应多次内置或自主模型接口调用。',
+      token_total: '本站服务器内置模型实际记录到的 Token 消耗；自主配置大模型 API 不计入。',
       reports: '分享报告相关记录数量，用来看报告保存和传播；下方行为表会拆分保存、读取等行为。',
       bot_hits: '被识别为搜索引擎、AI Bot 或脚本工具的访问次数；不计入普通 UV、地区和用户归因。'
     };
@@ -973,7 +1500,22 @@
     const $ = (selector) => document.querySelector(selector);
     const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 
+    // Theme B swaps the dashboard's blue/violet for the front page's Bilibili blue/pink.
+    const THEME_COLORS = document.documentElement.dataset.theme === 'b'
+      ? { '#0098c8': '#00aeec', '#6955b8': '#fb7299', '#9fd6ea': '#8fdcf7', '#0b5f7d': '#00699a' }
+      : null;
+
+    function themeColors(value) {
+      if (typeof value === 'string') return THEME_COLORS[value] || value;
+      if (Array.isArray(value)) return value.map(themeColors);
+      if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+        return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, themeColors(item)]));
+      }
+      return value;
+    }
+
     function setChartOption(id, option) {
+      if (THEME_COLORS) option = themeColors(option);
       const element = document.getElementById(id);
       if (!element) return;
       if (!window.echarts) {
@@ -997,17 +1539,6 @@
 
     function formatNumber(value) {
       return Number(value || 0).toLocaleString('zh-CN');
-    }
-
-    function formatBytes(value) {
-      const units = ['B', 'KB', 'MB', 'GB'];
-      let size = Number(value || 0);
-      let index = 0;
-      while (size >= 1024 && index < units.length - 1) {
-        size /= 1024;
-        index += 1;
-      }
-      return `${size.toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
     }
 
     function formatMs(value) {
@@ -1045,11 +1576,27 @@
         ['builtin_ai_calls', '内置AI接口', KPI_HELP.builtin_ai_calls],
         ['custom_ai_calls', '自主模型', KPI_HELP.custom_ai_calls],
         ['analysis_jobs', 'AI任务记录', KPI_HELP.analysis_jobs],
+        ['token_total', 'Token 消耗', KPI_HELP.token_total],
         ['reports', '分享报告', ''],
         ['bot_hits', 'Bot 流量', KPI_HELP.bot_hits]
       ];
+      const comparable = addressComparable(data.meta || {});
       $('#kpiGrid').innerHTML = fields.map(([key, label, help]) => {
         const item = compare[key] || { current: 0, diff: 0, pct: 0 };
+        if (!comparable && ADDRESS_METRICS.includes(key) && item.has_previous !== false) {
+          return `
+          <div class="panel kpi">
+            <div>
+              <div class="kpi-title-row">
+                <div class="kpi-label">${escapeHtml(label)}</div>
+                ${helpTip(help, 'kpi-help')}
+              </div>
+              <div class="kpi-value">${formatNumber(item.current)}</div>
+            </div>
+            <div class="delta">与上一周期口径不同，不作比较</div>
+          </div>
+        `;
+        }
         return `
           <div class="panel kpi">
             <div>
@@ -1083,6 +1630,15 @@
         symbolSize: 5,
         data: data.daily.map((item) => item[key] || 0)
       }));
+      if (data.daily.some((item) => item.date === VISITOR_ADDRESS_SINCE)) {
+        series[1].markLine = {
+          silent: true,
+          symbol: 'none',
+          lineStyle: { type: 'dashed', color: '#a86f16' },
+          label: { formatter: '日UV 改按访客地址', color: '#a86f16', position: 'insideEndTop' },
+          data: [{ xAxis: VISITOR_ADDRESS_SINCE.slice(5) }]
+        };
+      }
       setChartOption('trafficChart', {
         color: palette,
         tooltip: { trigger: 'axis' },
@@ -1146,6 +1702,189 @@
         yAxis: { type: 'value', splitLine: { lineStyle: { color: '#edf1f3' } } },
         series: series.length ? series : [{ name: '暂无 AI 分析', type: 'bar', data: dates.map(() => 0) }]
       });
+    }
+
+    function insightRows(id, rows, cells, n) {
+      document.getElementById(id).innerHTML = rows.length ? rows.map(r => '<tr>' + cells(r).map(v=>`<td>${escapeHtml(v)}</td>`).join('')+'</tr>').join('') : `<tr><td colspan="${n}"><div class="empty">当前筛选范围暂无记录</div></td></tr>`;
+    }
+    function renderInsights(data) {
+      const x = data.insights || {}, a = x.acquisition || {};
+      $('#objectScope').textContent = `已关联 ${formatNumber(x.objects)} 个对象 · ${formatNumber(x.linked_events)} 条已关联事件 · ${formatNumber(x.unlinked_events)} 条缺少有效对象 ID`;
+      insightRows('objectTable', x[$('#objectView').value] || [], r=>[r.site+(r.bvid?' / '+r.bvid:''),r.materials,r.modes,r.providers,r.share?'有记录':'未记录',formatNumber(r.objects)],6);
+      insightRows('rawActionTable',x.raw_actions||[],r=>[r.event,r.name,formatNumber(r.count)],3);
+      $('#acquisitionScope').textContent = `首次记录 ${a.first_record_at || '尚未采集'} · ${formatNumber(a.visits)} 次访问 · ${formatNumber(a.ai_visits)} 次访问发起 AI · ${formatNumber(a.unlinked_ai_requests)} 条 AI 请求未关联本期进入的访问`;
+      insightRows('acquisitionTable',a.channels||[],r=>[r.source,r.entry,(r.content||'未标记')+' / '+(r.position||'未标记'),formatNumber(r.visits),formatNumber(r.ai_visits),r.visits?(r.ai_visits/r.visits*100).toFixed(1)+'%':'—'],6);
+    }
+    function renderTokenPurpose(data, usage) {
+      const rows=usage.by_kind||[], traffic=data.ai_analysis_breakdown||[];
+      const purposeWords={'弹幕内容分析':'内容分析','字幕深度分析':'深度分析','评论联合分析':'评论联合分析','全量综合分析':'全量综合分析'};
+      $('#tokenTableHead').innerHTML='<tr><th>分析用途</th><th>内置请求 / UV标识</th><th>模型调用</th><th>输入 Token</th><th>输出 Token</th><th>总 Token</th><th>估算 Token 占比</th></tr>';
+      insightRows('tokenDailyTable',rows,r=>{
+        const word=purposeWords[r.name], t=word?traffic.find(t=>t.name==='内置'+word):null;
+        return [r.name,t?`${formatNumber(t.count ?? t.value)} / ${formatNumber(t.uv)}`:'无匹配请求口径',formatNumber(r.calls),formatNumber(r.prompt_tokens),formatNumber(r.completion_tokens),formatNumber(r.value),r.value?(r.estimated_tokens/r.value*100).toFixed(1)+'%':'—'];
+      },7);
+      setChartOption('tokenChart',{tooltip:{trigger:'axis'},grid:{left:65,right:25,top:24,bottom:58},xAxis:{type:'category',data:rows.map(r=>r.name),axisLabel:{interval:0}},yAxis:{type:'value'},series:[{name:'Token',type:'bar',data:rows.map(r=>r.value),itemStyle:{color:'#0098c8'}}]});
+    }
+    $('#objectView').addEventListener('change',()=>{if(state.data)renderInsights(state.data);});
+
+    function renderTokenUsage(data) {
+      const usage = data.token_usage || {};
+      const dailyRows = usage.daily_rows || data.daily || [];
+      const isModelView = state.tokenUsageView === 'model';
+      $$('.segmented button[data-token-view]').forEach((button) => {
+        button.classList.toggle('active', button.dataset.tokenView === state.tokenUsageView);
+      });
+      $('#tokenScopeText').textContent = 'Token 随日期与站点筛选，但不排除管理员；请求/UV遵循管理员过滤。模型调用不等于任务数，估算占比按 Token 计，不作人均或每任务成本。';
+      if (state.tokenUsageView === 'purpose') { renderTokenPurpose(data, usage); return; }
+      if (isModelView) {
+        renderTokenUsageByModel(usage, dailyRows);
+        return;
+      }
+      const dates = dailyRows.map((item) => String(item.date || '').slice(5));
+      const promptData = dailyRows.map((item) => Number(item.token_prompt || 0));
+      const completionData = dailyRows.map((item) => Number(item.token_completion || 0));
+      const totalData = dailyRows.map((item) => Number(item.token_total || 0));
+      setChartOption('tokenChart', {
+        color: ['#0098c8', '#138a5b'],
+        tooltip: {
+          trigger: 'axis',
+          axisPointer: { type: 'shadow' },
+          formatter: (params) => {
+            const index = params && params.length ? params[0].dataIndex : 0;
+            const row = dailyRows[index] || {};
+            return [
+              escapeHtml(row.date || ''),
+              `总 Token：${formatNumber(row.token_total || 0)}`,
+              `输入：${formatNumber(row.token_prompt || 0)}`,
+              `输出：${formatNumber(row.token_completion || 0)}`,
+              `调用：${formatNumber(row.token_calls || 0)}`
+            ].join('<br>');
+          }
+        },
+        legend: { top: 8, textStyle: { color: '#66727d' } },
+        grid: { left: 58, right: 24, top: 58, bottom: 34 },
+        xAxis: { type: 'category', data: dates, axisLine: { lineStyle: { color: '#dfe6ea' } } },
+        yAxis: {
+          type: 'value',
+          axisLabel: {
+            color: '#66727d',
+            formatter: (value) => Number(value) >= 1000 ? `${Math.round(Number(value) / 1000)}k` : value
+          },
+          splitLine: { lineStyle: { color: '#edf1f3' } }
+        },
+        series: [
+          {
+            name: '输入 Token',
+            type: 'bar',
+            stack: 'tokens',
+            data: promptData,
+            barMaxWidth: 34
+          },
+          {
+            name: '输出 Token',
+            type: 'bar',
+            stack: 'tokens',
+            data: completionData,
+            barMaxWidth: 34,
+            label: {
+              show: true,
+              position: 'top',
+              color: '#66727d',
+              formatter: (item) => {
+                const value = totalData[item.dataIndex] || 0;
+                return value ? formatNumber(value) : '';
+              }
+            }
+          }
+        ]
+      });
+
+      const nonEmptyDaily = dailyRows.filter((item) => Number(item.token_total || 0) > 0);
+      $('#tokenTableHead').innerHTML = '<tr><th>日期</th><th class="numeric">总 Token</th><th class="numeric">输入 Token</th><th class="numeric">输出 Token</th><th class="numeric">调用次数</th></tr>';
+      $('#tokenDailyTable').innerHTML = nonEmptyDaily.length
+        ? nonEmptyDaily.slice().reverse().map((item) => `
+            <tr>
+              <td>${escapeHtml(item.date || '')}</td>
+              <td class="numeric">${formatNumber(item.token_total || 0)}</td>
+              <td class="numeric">${formatNumber(item.token_prompt || 0)}</td>
+              <td class="numeric">${formatNumber(item.token_completion || 0)}</td>
+              <td class="numeric">${formatNumber(item.token_calls || 0)}</td>
+            </tr>
+          `).join('')
+        : '<tr><td colspan="5"><div class="empty">暂无 Token 记录</div></td></tr>';
+    }
+
+    function renderTokenUsageByModel(usage, dailyRows) {
+      const modelRows = usage.by_model || [];
+      const modelDailyRows = usage.by_model_daily || [];
+      const modelNames = modelRows.map((item) => item.name).filter(Boolean);
+      const dates = dailyRows.map((item) => String(item.date || ''));
+      const dateLabels = dates.map((date) => date.slice(5));
+      const valuesByDateAndModel = new Map();
+      modelDailyRows.forEach((item) => {
+        const key = `${item.date || ''}::${item.model || ''}`;
+        valuesByDateAndModel.set(key, Number(item.token_total || 0));
+      });
+      const series = modelNames.map((model, index) => ({
+        name: model,
+        type: 'bar',
+        stack: 'models',
+        data: dates.map((date) => valuesByDateAndModel.get(`${date}::${model}`) || 0),
+        barMaxWidth: 34,
+        label: index === modelNames.length - 1 ? {
+          show: true,
+          position: 'top',
+          color: '#66727d',
+          formatter: (item) => {
+            const total = modelNames.reduce((sum, modelName) => sum + (valuesByDateAndModel.get(`${dates[item.dataIndex]}::${modelName}`) || 0), 0);
+            return total ? formatNumber(total) : '';
+          }
+        } : undefined
+      }));
+      setChartOption('tokenChart', {
+        color: palette,
+        tooltip: {
+          trigger: 'axis',
+          axisPointer: { type: 'shadow' },
+          formatter: (params) => {
+            const index = params && params.length ? params[0].dataIndex : 0;
+            const date = dates[index] || '';
+            const rows = (params || []).filter((item) => Number(item.value || 0) > 0);
+            const total = rows.reduce((sum, item) => sum + Number(item.value || 0), 0);
+            return [
+              escapeHtml(date),
+              `总 Token：${formatNumber(total)}`,
+              ...rows.map((item) => `${escapeHtml(item.seriesName)}：${formatNumber(item.value || 0)}`)
+            ].join('<br>');
+          }
+        },
+        legend: { top: 8, type: 'scroll', textStyle: { color: '#66727d' } },
+        grid: { left: 58, right: 24, top: 58, bottom: 34 },
+        xAxis: { type: 'category', data: dateLabels, axisLine: { lineStyle: { color: '#dfe6ea' } } },
+        yAxis: {
+          type: 'value',
+          axisLabel: {
+            color: '#66727d',
+            formatter: (value) => Number(value) >= 1000 ? `${Math.round(Number(value) / 1000)}k` : value
+          },
+          splitLine: { lineStyle: { color: '#edf1f3' } }
+        },
+        series: series.length ? series : [{ name: '暂无 Token 记录', type: 'bar', data: dateLabels.map(() => 0) }]
+      });
+
+      const nonEmptyModels = modelRows.filter((item) => Number(item.value || 0) > 0);
+      $('#tokenTableHead').innerHTML = '<tr><th>模型</th><th class="numeric">总 Token</th><th class="numeric">输入 Token</th><th class="numeric">输出 Token</th><th class="numeric">调用次数</th></tr>';
+      $('#tokenDailyTable').innerHTML = nonEmptyModels.length
+        ? nonEmptyModels.map((item) => `
+            <tr>
+              <td title="${escapeHtml(item.name || '')}">${escapeHtml(middleEllipsis(item.name || '未知模型', 42))}</td>
+              <td class="numeric">${formatNumber(item.value || 0)}</td>
+              <td class="numeric">${formatNumber(item.prompt_tokens || 0)}</td>
+              <td class="numeric">${formatNumber(item.completion_tokens || 0)}</td>
+              <td class="numeric">${formatNumber(item.calls || 0)}</td>
+            </tr>
+          `).join('')
+        : '<tr><td colspan="5"><div class="empty">暂无 Token 记录</div></td></tr>';
     }
 
     function renderStatusChart(data) {
@@ -1249,14 +1988,14 @@
       });
     }
 
-    function renderSimpleTable(selector, rows, firstLabel, valueLabel) {
-      renderMetricTable(selector, rows, firstLabel, [{ key: 'value', label: valueLabel }]);
+    function renderSimpleTable(selector, rows, firstLabel, valueLabel, emptyText) {
+      renderMetricTable(selector, rows, firstLabel, [{ key: 'value', label: valueLabel }], emptyText);
     }
 
-    function renderMetricTable(selector, rows, firstLabel, columns) {
+    function renderMetricTable(selector, rows, firstLabel, columns, emptyText = '暂无数据') {
       const target = $(selector);
       if (!rows || rows.length === 0) {
-        target.innerHTML = `<tr><td colspan="${columns.length + 1}"><div class="empty">暂无数据</div></td></tr>`;
+        target.innerHTML = `<tr><td colspan="${columns.length + 1}"><div class="empty">${escapeHtml(emptyText)}</div></td></tr>`;
         return;
       }
       target.innerHTML = rows.map((item) => `
@@ -1286,9 +2025,9 @@
         return parts.join('');
       }
       const parts = [BVID_HELP.section];
-      const artifactStart = dateOnly(coverage.artifact_start);
+      const artifactStart = dateOnly(coverage.analytics_event_start || coverage.artifact_start);
       const reportStart = dateOnly(coverage.report_start);
-      if (artifactStart) parts.push(`解析成功自 ${artifactStart} 起记录。`);
+      if (artifactStart) parts.push(`热门 BV 解析成功自 ${artifactStart} 起记录；总量按 /download 200 访问日志统计。`);
       if (reportStart) parts.push(`分享报告自 ${reportStart} 起记录。`);
       return parts.join('');
     }
@@ -1371,22 +2110,24 @@
           `).join('')
         : '<tr><td colspan="3"><div class="empty">当前范围内没有 API 错误</div></td></tr>';
 
-      const jobRows = (data.jobs.model_status || []);
+      const jobRows = summarizeJobRows(data.jobs.model_status || []);
       $('#jobTable').innerHTML = jobRows.length
         ? jobRows.map((item) => `
             <tr>
               <td>${escapeHtml(item.kind)}</td>
-              <td>${escapeHtml(item.model || '未记录模型')}</td>
-              <td><span class="tag ${jobStatusClass(item.status)}">${escapeHtml(item.status)}</span></td>
-              <td class="numeric">${formatNumber(item.count)}</td>
+              <td class="numeric">${formatNumber(item.total)}</td>
+              <td class="numeric">${jobCountBadge(item.direct_success, 'good')}</td>
+              <td class="numeric">${jobCountBadge(item.fallback_success, 'warn')}</td>
+              <td class="numeric">${jobCountBadge(item.failed, 'bad')}</td>
             </tr>
           `).join('')
-        : '<tr><td colspan="4"><div class="empty">暂无任务</div></td></tr>';
+        : '<tr><td colspan="5"><div class="empty">暂无任务</div></td></tr>';
 
       const botRows = [
         ...(((data.bot_traffic || {}).summary || []).map((item) => ({ name: item.name, value: item.value })))
       ];
       renderSimpleTable('#botTable', botRows, 'Bot 来源', '次数');
+      renderSimpleTable('#seoTable', ((data.seo_traffic || {}).targets || []), '搜索资源', '抓取');
 
       $('#errorTable').innerHTML = (data.recent_errors || []).length
         ? data.recent_errors.map((item) => `
@@ -1400,22 +2141,316 @@
 
     function renderMeta(data) {
       const meta = data.meta || {};
-      const latency = data.latency || {};
-      const active = data.kpis.active_jobs || {};
-      $('#freshnessText').textContent = `更新 ${formatDateTime(meta.generated_at)} · p95 ${formatMs(latency.p95_ms)} · 队列 ${formatNumber(active.queued || 0)}/${formatNumber(active.running || 0)}`;
-      const filter = meta.admin_filter || {};
-      const filterText = filter.enabled ? `，已过滤管理员 IP ${escapeHtml((filter.ips || []).join('、'))}` : '';
+      const exclusion = meta.viewer_exclusion || {};
+      const filterText = exclusion.requested === false ? '，未排除当前访问 IP' : (exclusion.enabled ? `，已自动排除当前访问 IP ${exclusion.ip}` : '，当前访问 IP 未识别，未自动排除');
+      const siteLabel = ((meta.filters || {}).site_label) || '中英合并';
+      const catchingUp = meta.refreshing && state.mode === 'days' && meta.range_end < localDate(0);
+      const refreshText = catchingUp ? ` · 暂显示截至 ${meta.range_end} 的数据，后台更新中` : (meta.refreshing ? ' · 后台更新中' : '');
+      $('#freshnessText').textContent = `更新 ${formatDateTime(meta.generated_at)} · ${siteLabel}${refreshText}`;
       const totals = ((data.kpis || {}).range_totals || {});
       const uvText = `UV去重 ${formatNumber(totals.uv || 0)}，日UV累计 ${formatNumber(totals.daily_uv_sum || 0)}`;
-      $('#scopeText').textContent = `${meta.range_start} 至 ${meta.range_end}，${uvText}，Bot流量 ${formatNumber(totals.bot_hits || 0)} 次，访问日志 ${formatBytes((meta.access_log || {}).size_bytes || 0)}，按钮点击 ${formatNumber((data.daily || []).reduce((sum, item) => sum + Number(item.button_clicks || 0), 0))} 次${filterText}。`;
+      const siteBreakdown = (((meta.filters || {}).site || 'all') === 'all' && Array.isArray(data.sites) && data.sites.length)
+        ? `，${data.sites.map((item) => `${item.name} PV ${formatNumber(item.pv)} / UV ${formatNumber(item.uv)}`).join('，')}`
+        : '';
+      $('#scopeText').textContent = `${meta.range_start} 至 ${meta.range_end}，口径 ${siteLabel}，${uvText}${siteBreakdown}，Bot流量 ${formatNumber(totals.bot_hits || 0)} 次，按钮点击 ${formatNumber((data.daily || []).reduce((sum, item) => sum + Number(item.button_clicks || 0), 0))} 次${filterText}。`;
+      const basisNote = addressBasisNote(meta);
+      $('#addressBasisNote').textContent = basisNote;
+      $('#addressBasisNote').hidden = !basisNote;
     }
+
+    const STEP_CLASS = {
+      '解析成功': 'ok', '下载文件': 'ok', '生成分享': 'ok', '打开分享': 'ok',
+      'AI·内置': 'ai', 'AI·自主': 'ai',
+      '解析失败': 'bad', '看到错误': 'bad', '自主模型失败': 'bad', 'AI 请求被拒': 'bad', '上传失败': 'bad', '分享失败': 'bad',
+      '获取插件': 'go', '去博客': 'go'
+    };
+    const percent = (value, digits = 1) => (value === null || value === undefined) ? '—' : `${(Number(value) * 100).toFixed(digits)}%`;
+    const clock = (seconds) => {
+      const total = Math.max(0, Number(seconds) || 0);
+      const m = Math.floor(total / 60);
+      const s = String(Math.floor(total % 60)).padStart(2, '0');
+      return m >= 60 ? `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m` : `${m}:${s}`;
+    };
+
+    function stepChips(steps, max = 7) {
+      const shown = (steps || []).slice(0, max).map((step) => `<span class="step-chip ${STEP_CLASS[step] || ''}">${escapeHtml(step)}</span>`);
+      if ((steps || []).length > max) shown.push(`<span class="step-chip">+${steps.length - max}</span>`);
+      return `<div class="step-chips">${shown.join('')}</div>`;
+    }
+
+    function qualityItem(label, value, note = '', warn = false) {
+      return `<div class="quality-item${warn ? ' is-warn' : ''}"><span>${escapeHtml(label)}</span><strong>${value}</strong>${note ? `<small>${escapeHtml(note)}</small>` : ''}</div>`;
+    }
+
+    function renderQuality(data) {
+      const extras = data.extras || {};
+      const traffic = extras.verified_traffic || {};
+      const journeys = state.journeys || {};
+      const returning = journeys.returning || {};
+      const buckets = Object.fromEntries((returning.buckets || []).map((item) => [item.name, item.value]));
+      const known = Number(returning.known_visits || 0);
+      const back = known ? known - Number(buckets['首次'] || 0) : 0;
+      const ratio = traffic.pv_per_visit;
+      $('#qualityStrip').innerHTML = [
+        qualityItem('浏览器访问', formatNumber(traffic.visits), `${formatNumber(traffic.visit_actors)} 个网络标识`),
+        qualityItem('页面 PV ÷ 访问', ratio ? `${ratio}×` : '—', ratio > 3 ? '自动化流量偏多' : '正常范围', ratio > 3),
+        qualityItem('回访占比', known ? percent(back / known) : '—', returning.tracking_start ? `${formatNumber(known)} 次可识别访问` : '部署后开始记录'),
+        qualityItem('搜索带来', formatNumber(((traffic.channels || []).find((item) => item.name === '搜索引擎') || {}).value), '次浏览器访问')
+      ].join('');
+      const daily = traffic.daily || [];
+      const backDaily = Object.fromEntries((returning.daily || []).map((item) => [item.date, item]));
+      setChartOption('qualityChart', {
+        color: ['#0098c8', '#a8b4bd', '#6955b8'],
+        tooltip: { trigger: 'axis' },
+        legend: { top: 4, textStyle: { color: '#66727d' } },
+        grid: { left: 42, right: 18, top: 42, bottom: 28 },
+        xAxis: { type: 'category', data: daily.map((item) => item.date.slice(5)), axisLine: { lineStyle: { color: '#dfe6ea' } } },
+        yAxis: { type: 'value', splitLine: { lineStyle: { color: '#edf1f3' } } },
+        series: [
+          { name: '浏览器访问', type: 'line', smooth: true, symbolSize: 4, areaStyle: { opacity: 0.08 }, data: daily.map((item) => item.visits) },
+          { name: '页面 PV', type: 'line', smooth: true, symbolSize: 4, lineStyle: { type: 'dashed' }, data: daily.map((item) => item.ua_pv) },
+          { name: '回访', type: 'bar', barMaxWidth: 10, data: daily.map((item) => (backDaily[item.date] || {}).returning || 0) }
+        ]
+      });
+      $('#qualityScope').textContent = ratio > 3
+        ? `页面 PV 是浏览器访问的 ${ratio} 倍，差额主要是不执行脚本的自动化访问，真人规模以浏览器访问为准`
+        : '浏览器访问、页面 PV 与回访';
+    }
+
+    function renderFunnel(data) {
+      const rows = ((data.extras || {}).funnel) || [];
+      const top = Math.max(1, ...rows.map((row) => Number(row.actors || 0)));
+      $('#funnelRows').innerHTML = rows.length ? rows.map((row, index) => {
+        const low = index > 0 && row.of_previous !== null && row.of_previous < 0.1;
+        const rate = index === 0 ? '起点' : `<strong>${percent(row.of_previous)}</strong> · 总 ${percent(row.of_first)}`;
+        return `<div class="funnel-row${low ? ' is-low' : ''}">
+          <span class="funnel-name">${escapeHtml(row.name.replace('（JS 确认）', ''))}</span>
+          <span class="funnel-bar"><i style="width:${Math.max(0.6, Number(row.actors || 0) / top * 100)}%"></i><b>${formatNumber(row.actors)}<em>${formatNumber(row.events)} 次</em></b></span>
+          <span class="funnel-rate">${rate}</span>
+        </div>`;
+      }).join('') : '<div class="empty">暂无漏斗数据</div>';
+    }
+
+    function renderParseHealth(data) {
+      const health = ((data.extras || {}).parse_health) || {};
+      const api = (data.api_endpoints || []).find((item) => item.name === '弹幕解析');
+      const failRate = health.attempts ? 1 - (health.success_rate || 0) : (api ? api.error_rate / 100 : null);
+      $('#parseHealthStrip').innerHTML = [
+        qualityItem('解析失败率', percent(failRate), health.attempts ? `${formatNumber(health.attempts)} 次尝试` : '访问日志口径', failRate > 0.1),
+        qualityItem('缓存命中', percent(health.cache_hit_rate), '3 小时内同一视频'),
+        qualityItem('弹幕覆盖率', percent(health.avg_coverage, 0), '获取数 ÷ 视频累计'),
+        qualityItem('上游抓取 P95', health.fetch_ms && health.fetch_ms.p95 ? formatMs(health.fetch_ms.p95) : '—', `已拦截爬虫 ${formatNumber(health.bot_blocked)} 次`)
+      ].join('');
+      $('#parseHealthScope').textContent = health.tracking_start
+        ? `解析结果自 ${health.tracking_start} 起逐次记录；更早的失败原因来自应用日志（含 Bot）`
+        : '逐次解析记录部署后开始积累；当前失败原因来自应用日志（含 Bot）';
+      const rows = [...(health.failures || []), ...(health.log_failures || []).map((item) => ({ ...item, name: `${item.name}（日志）` }))];
+      renderSimpleTable('#failureTable', rows, '失败原因', '次数');
+    }
+
+    // Paths load alongside the main data, with their own sequence so a newer filter or range drops older replies.
+    async function loadJourneys(key, tries = 0) {
+      const params = new URLSearchParams(key);
+      params.set('kind', state.visitKind || 'all');
+      if (state.journeysAbort) state.journeysAbort.abort();
+      const controller = new AbortController();
+      state.journeysAbort = controller;
+      const seq = (state.journeysSeq || 0) + 1;
+      state.journeysSeq = seq;
+      $('#pathScope').textContent = '正在读取访问路径…';
+      try {
+        const response = await fetch(`/api/v2/dashboard-journeys?${params.toString()}`, { cache: 'no-store', signal: controller.signal });
+        const payload = await readJson(response);
+        if (seq !== state.journeysSeq || key !== state.activeRequestKey) return;
+        if (response.status === 202 && payload && (payload.error || {}).code === 'BUILDING' && tries < 60) {
+          // Paths are generated together with the main data; ask again shortly.
+          $('#pathScope').textContent = '正在生成访问路径…';
+          window.setTimeout(() => {
+            if (seq === state.journeysSeq && key === state.activeRequestKey) loadJourneys(key, tries + 1);
+          }, 3000);
+          return;
+        }
+        if (!response.ok || !payload || !payload.success) throw new Error(`访问路径读取失败（HTTP ${response.status}），请稍后点“刷新”重试`);
+        await opsChartsReady;
+        if (seq !== state.journeysSeq || key !== state.activeRequestKey) return;
+        state.journeys = payload.data;
+        if (state.data) renderQuality(state.data);
+        renderPaths(payload.data);
+        renderVisits(payload.data);
+        renderVideoProfile(payload.data);
+        renderHeatmap(payload.data);
+        renderUiOutcomes(payload.data);
+        resizeChartsSoon();
+      } catch (error) {
+        if (error && error.name === 'AbortError') return;
+        if (seq === state.journeysSeq) $('#pathScope').textContent = error.message || String(error);
+      }
+    }
+
+    function renderPaths(journeys) {
+      const sankey = journeys.sankey || { nodes: [], links: [] };
+      $('#pathScope').textContent = `${formatNumber(journeys.visits_total)} 次浏览器访问 · ${formatNumber(journeys.linked_events)} 个已关联操作 · 每列不足 1.5% 的步骤合并为“其他操作”，图中展示前 5 步`;
+      const stepColor = (name) => {
+        const step = name.split('·').slice(1).join('·');
+        const cls = STEP_CLASS[step];
+        return step === '离开' || step === '继续…' ? '#c4ccd2' : step === '其他操作' ? '#8c98a2' : cls === 'ok' ? '#138a5b' : cls === 'ai' ? '#6955b8' : cls === 'bad' ? '#bd3930' : cls === 'go' ? '#a86f16' : '#0098c8';
+      };
+      setChartOption('pathChart', {
+        tooltip: {
+          trigger: 'item',
+          formatter: (item) => item.dataType === 'edge'
+            ? `${escapeHtml(item.data.source.split('·').slice(1).join('·'))} → ${escapeHtml(item.data.target.split('·').slice(1).join('·'))}<br>${formatNumber(item.data.value)} 次访问`
+            : `第 ${escapeHtml(item.name.split('·')[0])} 步 · ${escapeHtml(item.name.split('·').slice(1).join('·'))}<br>${formatNumber(item.value)} 次访问`
+        },
+        series: [{
+          type: 'sankey',
+          left: 8,
+          right: 110,
+          top: 12,
+          bottom: 12,
+          nodeGap: 10,
+          nodeWidth: 12,
+          nodeAlign: 'left',
+          layoutIterations: 0,
+          emphasis: { focus: 'adjacency' },
+          label: { color: '#14171a', fontSize: 12, formatter: (item) => item.value >= Number(journeys.visits_total || 0) * 0.03 ? item.name.split('·').slice(1).join('·') : '' },
+          lineStyle: { color: 'gradient', opacity: 0.28, curveness: 0.5 },
+          data: (sankey.nodes || []).map((node) => ({ ...node, itemStyle: { color: stepColor(node.name) } })),
+          links: sankey.links || []
+        }]
+      });
+      const total = Number(journeys.visits_total || 0);
+      $('#pathTable').innerHTML = (journeys.paths || []).length ? journeys.paths.map((row) => `
+        <tr><td>${stepChips(row.path.split(' → '), 8)}</td><td class="numeric">${formatNumber(row.visits)}</td><td class="numeric">${percent(row.share)}</td></tr>
+      `).join('') : '<tr><td colspan="3"><div class="empty">当前范围暂无访问路径</div></td></tr>';
+      $('#exitTable').innerHTML = (journeys.exits || []).length ? journeys.exits.map((row) => `
+        <tr><td>${stepChips([row.name])}</td><td class="numeric">${formatNumber(row.value)}</td><td class="numeric">${total ? percent(row.value / total) : '—'}</td></tr>
+      `).join('') : '<tr><td colspan="3"><div class="empty">暂无数据</div></td></tr>';
+    }
+
+    function renderVisits(journeys) {
+      const rows = journeys.visits || [];
+      $('#visitScope').textContent = `符合筛选的访问 ${formatNumber(journeys.visits_matched)} 次，列出最近 ${formatNumber(rows.length)} 次；点击查看时间线`;
+      $('#visitTable').innerHTML = rows.length ? rows.map((row) => `
+        <tr data-site="${escapeHtml(row.site)}" data-visit="${escapeHtml(row.visit_id)}">
+          <td>${escapeHtml(formatDateTime(row.started_at).slice(5, 16))}<br><span class="tag">${row.site === 'en' ? '英文' : '中文'}${row.first_seen_days > 0 ? ` · 回访 ${row.first_seen_days} 天` : ''}</span></td>
+          <td>${escapeHtml(row.source || '直接/未知')}<br><span class="tag">${escapeHtml(row.entry)}</span></td>
+          <td class="trace-path">${stepChips(row.steps.slice(1), 8)}${row.videos.length ? `<div class="trace-videos">${row.videos.map((video) => escapeHtml(video.title || video.bvid)).join(' · ')}</div>` : ''}</td>
+          <td class="numeric">${row.duration_seconds === null ? '—' : clock(row.duration_seconds)}</td>
+        </tr>
+      `).join('') : '<tr><td colspan="4"><div class="empty">当前筛选下没有访问</div></td></tr>';
+    }
+
+    async function openVisit(site, visitId, rowElement) {
+      $$('#visitTable tr').forEach((row) => row.classList.toggle('active', row === rowElement));
+      const panel = $('#traceDetail');
+      panel.innerHTML = '<div class="empty">正在读取时间线…</div>';
+      try {
+        const response = await fetch(`/api/v2/dashboard-journeys/${encodeURIComponent(site)}/${encodeURIComponent(visitId)}`, { cache: 'no-store' });
+        const payload = await readJson(response);
+        if (!response.ok || !payload || !payload.success) throw new Error('时间线读取失败');
+        const data = payload.data;
+        const v = data.visit;
+        const items = data.timeline.map((item) => {
+          const cls = STEP_CLASS[item.step] || '';
+          const repeat = item.repeat ? ` ×${item.repeat}` : '';
+          return `<li class="${cls}"><time>+${clock(item.offset)}</time>${escapeHtml(item.step)}${repeat}${item.detail ? `<span class="detail">${escapeHtml(item.detail)}</span>` : ''}</li>`;
+        }).join('');
+        const outcomes = data.parse_outcomes.map((o) => `<li class="${o.success ? 'ok' : 'bad'}"><time>${escapeHtml(formatDateTime(o.ts).slice(-8))}</time>${o.success ? '解析成功' : '解析失败'}${o.cache_hit ? ' · 命中缓存' : ''}<span class="detail">${escapeHtml(o.bvid || '')}${o.title ? `《${escapeHtml(o.title)}》` : ''}${o.success && o.total_count ? ` · 获取 ${formatNumber(o.fetched_count)} / 累计 ${formatNumber(o.total_count)}` : ''}${o.error ? ` · ${escapeHtml(o.error)}` : ''}${o.duration_ms ? ` · ${formatMs(o.duration_ms)}` : ''}</span></li>`).join('');
+        const jobs = data.jobs.map((job) => `<li class="${job.status === 'succeeded' ? 'ai' : 'bad'}"><time>${escapeHtml(formatDateTime(job.ts).slice(-8))}</time>${escapeHtml(job.kind)} · ${job.status === 'succeeded' ? '成功' : escapeHtml(job.status)}<span class="detail">${job.seconds !== null ? `${job.seconds} 秒` : ''}${job.error ? ` · ${escapeHtml(job.error)}` : ''}</span></li>`).join('');
+        panel.innerHTML = `
+          <div class="trace-head">
+            <strong>${escapeHtml(formatDateTime(v.started_at))} · ${escapeHtml(v.source || '直接/未知')} → ${escapeHtml(v.entry)}</strong>
+            <span>${v.site === 'en' ? '英文站' : '中文站'} · 网络标识 ${escapeHtml(v.network)}${v.first_seen_days > 0 ? ` · ${v.first_seen_days} 天前首次来过` : (v.first_seen_days === 0 ? ' · 首次访问' : '')}</span>
+          </div>
+          <ul class="timeline">${items || '<li>没有关联到的操作</li>'}</ul>
+          ${outcomes ? `<div class="trace-sub">解析结果</div><ul class="timeline">${outcomes}</ul>` : ''}
+          ${jobs ? `<div class="trace-sub">AI 任务</div><ul class="timeline">${jobs}</ul>` : ''}
+        `;
+      } catch (error) {
+        panel.innerHTML = `<div class="empty">${escapeHtml(error.message || String(error))}</div>`;
+      }
+    }
+
+    function barLines(title, rows) {
+      const max = Math.max(1, ...rows.map((row) => Number(row.value || 0)));
+      return `<div><h4>${escapeHtml(title)}</h4>${rows.length ? rows.map((row) => `
+        <div class="bar-line"><span>${escapeHtml(row.name)}</span><i style="width:${Number(row.value || 0) / max * 100}%"></i><span>${formatNumber(row.value)}</span></div>
+      `).join('') : '<div class="empty">暂无</div>'}</div>`;
+    }
+
+    function renderVideoProfile(journeys) {
+      const profile = journeys.video_profile || {};
+      const unknownZone = ((profile.by_type || []).find((item) => item.name === '未记录分区') || {}).value || 0;
+      $('#videoProfileScope').textContent = `${formatNumber(profile.videos)} 个视频 · ${formatNumber(profile.parses)} 次解析成功${unknownZone ? ` · ${formatNumber(unknownZone)} 次的视频缓存早于分区补全，未计入分区图` : ''}${profile.missing_meta_parses ? ` · ${formatNumber(profile.missing_meta_parses)} 次缺少视频信息` : ''}`;
+      const types = (profile.by_type || []).filter((item) => item.name !== '未记录分区').slice().reverse();
+      setChartOption('videoTypeChart', {
+        color: ['#0098c8'],
+        tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
+        grid: { left: 8, right: 36, top: 8, bottom: 8, containLabel: true },
+        xAxis: { type: 'value', splitLine: { lineStyle: { color: '#edf1f3' } } },
+        yAxis: { type: 'category', data: types.map((item) => item.name), axisLine: { lineStyle: { color: '#dfe6ea' } } },
+        series: [{ name: '解析成功', type: 'bar', barMaxWidth: 14, label: { show: true, position: 'right', color: '#66727d' }, data: types.map((item) => item.value) }]
+      });
+      $('#profileBars').innerHTML = barLines('视频时长', profile.by_duration || []) + barLines('累计弹幕量', profile.by_danmaku || []) + barLines('播放量', profile.by_views || []);
+    }
+
+    function renderHeatmap(journeys) {
+      const heat = journeys.heatmap || {};
+      const grid = (state.heatMode === 'parses' ? heat.parses : heat.visits) || [];
+      const points = [];
+      let max = 0;
+      grid.forEach((row, day) => row.forEach((value, hour) => { points.push([hour, day, value]); max = Math.max(max, value); }));
+      setChartOption('heatmapChart', {
+        tooltip: { position: 'top', formatter: (item) => `${heat.weekdays[item.value[1]]} ${item.value[0]}:00–${item.value[0] + 1}:00<br>${formatNumber(item.value[2])} 次` },
+        grid: { left: 44, right: 12, top: 8, bottom: 52 },
+        xAxis: { type: 'category', data: Array.from({ length: 24 }, (_, hour) => String(hour)), splitArea: { show: true }, axisLine: { lineStyle: { color: '#dfe6ea' } } },
+        yAxis: { type: 'category', data: heat.weekdays || [], splitArea: { show: true }, axisLine: { lineStyle: { color: '#dfe6ea' } } },
+        visualMap: { min: 0, max: Math.max(1, max), calculable: false, orient: 'horizontal', left: 'center', bottom: 4, itemHeight: 120, inRange: { color: ['#f1f5f7', '#9fd6ea', '#0098c8', '#0b5f7d'] }, textStyle: { color: '#66727d' } },
+        series: [{ type: 'heatmap', data: points, itemStyle: { borderColor: '#fff', borderWidth: 1 } }]
+      });
+    }
+
+    function renderUiOutcomes(journeys) {
+      const ui = journeys.ui_outcomes || {};
+      // These events are new in this release, so an empty range before deployment is expected, not a fault.
+      const pending = '部署后开始记录：用户页面上出现的解析、AI、上传与分享错误';
+      renderSimpleTable('#uiEventTable', ui.events || [], '事件', '次数', pending);
+      renderSimpleTable('#uiReasonTable', (ui.reasons || []).map((row) => ({ name: `${row.event} · ${row.reason}`, value: row.value })), '事件 · 原因', '次数', '部署后开始记录');
+      $('#uiScope').textContent = (ui.events || []).length ? '页面实际展示给用户的失败与自主模型结果' : '新增埋点，部署后开始积累';
+    }
+
+    $('#visitTable').addEventListener('click', (event) => {
+      const row = event.target.closest('tr[data-visit]');
+      if (row) openVisit(row.dataset.site, row.dataset.visit, row);
+    });
+    $$('.segmented button[data-visit-kind]').forEach((button) => {
+      button.addEventListener('click', () => {
+        state.visitKind = button.dataset.visitKind;
+        $$('.segmented button[data-visit-kind]').forEach((item) => item.classList.toggle('active', item === button));
+        $('#traceDetail').innerHTML = '<div class="empty">选择左侧一次访问查看时间线</div>';
+        loadJourneys(state.activeRequestKey);
+      });
+    });
+    $$('.segmented button[data-heat]').forEach((button) => {
+      button.addEventListener('click', () => {
+        state.heatMode = button.dataset.heat;
+        $$('.segmented button[data-heat]').forEach((item) => item.classList.toggle('active', item === button));
+        if (state.journeys) renderHeatmap(state.journeys);
+      });
+    });
 
     function render(data) {
       renderMeta(data);
       renderKpis(data);
       renderTrafficChart(data);
+      renderQuality(data);
+      renderFunnel(data);
+      renderParseHealth(data);
       renderBehaviorPanel(data);
       renderAiAnalysisChart(data);
+      renderTokenUsage(data);
+      renderInsights(data);
       renderStatusChart(data);
       renderUaChart(data);
       renderBotChart(data);
@@ -1448,8 +2483,7 @@
         key: '',
         expectedStart: '',
         expectedEnd: '',
-        expectedFilter: Boolean(state.filterAdminIp && state.adminIp),
-        expectedAdminIp: state.adminIp
+        expectedSite: state.site || 'all'
       };
       if (selection.preset === 'yesterday') {
         const yesterday = localDate(-1);
@@ -1486,9 +2520,11 @@
         request.endDate = request.expectedEnd;
         params.set('days', days);
       }
-      if (state.filterAdminIp && state.adminIp) {
-        params.set('exclude_ip', state.adminIp);
-      }
+      const site = ['all', 'cn', 'en'].includes(state.site) ? state.site : 'all';
+      request.expectedSite = site;
+      params.set('site', site);
+      request.excludeCurrentIp = $('#excludeCurrentIp').checked;
+      params.set('exclude_current_ip', request.excludeCurrentIp ? '1' : '0');
       request.key = params.toString();
       return request;
     }
@@ -1510,54 +2546,21 @@
           : state.mode === 'days' && Number(button.dataset.days) === Number(state.days);
         button.classList.toggle('active', active);
       });
-    }
-
-    function loadAdminFilterPrefs() {
-      try {
-        const saved = JSON.parse(localStorage.getItem(ADMIN_FILTER_STORAGE_KEY) || '{}');
-        if (typeof saved.enabled === 'boolean') {
-          state.filterAdminIp = saved.enabled;
-        }
-        if (saved.ip) {
-          state.adminIp = String(saved.ip);
-        }
-      } catch (error) {
-        state.filterAdminIp = true;
-        state.adminIp = DEFAULT_ADMIN_IP;
-      }
-      updateAdminFilterControls();
-    }
-
-    function saveAdminFilterPrefs() {
-      localStorage.setItem(ADMIN_FILTER_STORAGE_KEY, JSON.stringify({
-        enabled: state.filterAdminIp,
-        ip: state.adminIp || DEFAULT_ADMIN_IP
-      }));
-    }
-
-    function updateAdminFilterControls() {
-      $('#adminIpEnabled').checked = Boolean(state.filterAdminIp);
-      $('#adminIpInput').value = state.adminIp || DEFAULT_ADMIN_IP;
-    }
-
-    function applyAdminFilter() {
-      state.filterAdminIp = $('#adminIpEnabled').checked;
-      state.adminIp = ($('#adminIpInput').value || DEFAULT_ADMIN_IP).trim();
-      updateAdminFilterControls();
-      saveAdminFilterPrefs();
-      state.responseCache.clear();
-      state.prefetches.clear();
-      state.prefetchStarted = false;
-      loadDashboard(currentSelection());
+      $$('.site-filter button').forEach((button) => {
+        button.classList.toggle('active', button.dataset.site === state.site);
+      });
     }
 
     function setDashboardLoading(request) {
       state.data = null;
+      $('#objectScope').textContent = '正在读取当前范围';
+      $('#acquisitionScope').textContent = '正在读取当前范围';
       $('#dashboardRoot').classList.add('loading');
       $('#errorBox').style.display = 'none';
-      $('#freshnessText').textContent = `正在读取 ${request.label}`;
-      $('#scopeText').textContent = `正在读取 ${request.label}，返回数据与当前筛选匹配后才会更新看板。`;
-      $('#kpiGrid').innerHTML = Array.from({ length: 10 }).map(() => `
+      const siteText = request.expectedSite === 'cn' ? '中文' : (request.expectedSite === 'en' ? '英文' : '合并');
+      $('#freshnessText').textContent = `正在读取 ${request.label} · ${siteText}`;
+      $('#scopeText').textContent = `正在读取 ${request.label} · ${siteText}，返回数据与当前筛选匹配后才会更新看板。`;
+      $('#kpiGrid').innerHTML = Array.from({ length: 11 }).map(() => `
         <div class="panel kpi">
           <div>
             <div class="kpi-label loading-note">读取中</div>
@@ -1567,14 +2570,17 @@
         </div>
       `).join('');
       [
+        ['#objectTable',6], ['#rawActionTable',3], ['#acquisitionTable',6],
         ['#behaviorTable', 4],
         ['#pageTable', 4],
         ['#referrerTable', 4],
         ['#regionTable', 3],
         ['#aiAnalysisTable', 4],
+        ['#tokenDailyTable', 5],
         ['#apiTable', 3],
-        ['#jobTable', 4],
+        ['#jobTable', 5],
         ['#botTable', 2],
+        ['#seoTable', 2],
         ['#errorTable', 2],
         ['#bvidTable', state.bvidMode === 'ai' ? 6 : 7]
       ].forEach(([selector, colspan]) => {
@@ -1605,43 +2611,27 @@
     window.addEventListener('scroll', hideHelpTooltip, { passive: true });
     window.addEventListener('resize', hideHelpTooltip);
 
+    // An empty or non-JSON body (a CDN or gateway error page) becomes null instead of a JSON parse error.
+    async function readJson(response) {
+      const text = await response.text();
+      try {
+        return text ? JSON.parse(text) : null;
+      } catch (error) {
+        return null;
+      }
+    }
+
     function responseMatchesRequest(data, request) {
       const meta = data.meta || {};
-      if (request.expectedStart && meta.range_start !== request.expectedStart) return false;
-      if (request.expectedEnd && meta.range_end !== request.expectedEnd) return false;
+      // While the server catches up, a rolling window may show its newest earlier copy of the same length.
+      const catchingUp = request.mode === 'days' && meta.refreshing && meta.range_end < request.expectedEnd;
+      if (!catchingUp && request.expectedStart && meta.range_start !== request.expectedStart) return false;
+      if (!catchingUp && request.expectedEnd && meta.range_end !== request.expectedEnd) return false;
       if (request.mode === 'days' && Number(meta.days || 0) !== Number(request.days || 0)) return false;
-      const filter = meta.admin_filter || {};
-      const expectedFilter = Boolean(request.expectedFilter);
-      if (Boolean(filter.enabled) !== expectedFilter) return false;
-      if (expectedFilter && !(filter.ips || []).includes(request.expectedAdminIp)) return false;
+      const filters = meta.filters || {};
+      if ((filters.site || 'all') !== (request.expectedSite || 'all')) return false;
+      if ((meta.viewer_exclusion || {}).requested !== request.excludeCurrentIp) return false;
       return true;
-    }
-
-    function scheduleDashboardPrefetch() {
-      if (state.prefetchStarted) return;
-      state.prefetchStarted = true;
-      const selections = [1, { preset: 'yesterday' }, 7, 90];
-      selections.forEach((selection, index) => {
-        window.setTimeout(() => prefetchDashboard(selection), 450 + index * 850);
-      });
-    }
-
-    async function prefetchDashboard(selection) {
-      const request = buildDashboardRequest(selection);
-      if (state.responseCache.has(request.key) || state.prefetches.has(request.key)) return;
-      const promise = fetch(`/api/v2/ops-dashboard?${request.key}`, { cache: 'no-store' })
-        .then((response) => response.json().then((payload) => ({ response, payload })))
-        .then(({ response, payload }) => {
-          if (!response.ok || !payload.success) return;
-          if (!responseMatchesRequest(payload.data || {}, request)) return;
-          state.responseCache.set(request.key, { cachedAt: Date.now(), data: payload.data });
-        })
-        .catch(() => {})
-        .finally(() => {
-          state.prefetches.delete(request.key);
-        });
-      state.prefetches.set(request.key, promise);
-      await promise;
     }
 
     async function loadDashboard(selection = currentSelection(), options = {}) {
@@ -1653,54 +2643,35 @@
       state.requestSeq = requestId;
       state.activeRequestKey = request.key;
       applyRequestSelection(request);
-      const cached = state.responseCache.get(request.key);
-      if (!options.force && cached && Date.now() - cached.cachedAt < DASHBOARD_CACHE_MS) {
-        state.abortController = null;
-        $('#dashboardRoot').classList.remove('loading');
-        Object.values(state.charts).forEach((instance) => instance && instance.hideLoading && instance.hideLoading());
-        state.data = cached.data;
-        render(cached.data);
-        scheduleDashboardPrefetch();
-        return;
-      }
-      const pendingPrefetch = state.prefetches.get(request.key);
-      if (!options.force && pendingPrefetch) {
-        state.abortController = null;
-        setDashboardLoading(request);
-        try {
-          await pendingPrefetch;
-          if (requestId !== state.requestSeq || request.key !== state.activeRequestKey) {
-            return;
-          }
-          const ready = state.responseCache.get(request.key);
-          if (!ready) {
-            throw new Error('当前筛选仍在计算，请稍后刷新');
-          }
-          state.data = ready.data;
-          render(ready.data);
-          scheduleDashboardPrefetch();
-        } catch (error) {
-          if (requestId === state.requestSeq && request.key === state.activeRequestKey) {
-            $('#errorBox').textContent = error.message || String(error);
-            $('#errorBox').style.display = 'block';
-          }
-        } finally {
-          if (requestId === state.requestSeq && request.key === state.activeRequestKey) {
-            $('#dashboardRoot').classList.remove('loading');
-            Object.values(state.charts).forEach((instance) => instance && instance.hideLoading && instance.hideLoading());
-          }
-        }
-        return;
-      }
       const controller = new AbortController();
       state.abortController = controller;
-      setDashboardLoading(request);
+      if (!options.quiet && !options.buildingSince) {
+        setDashboardLoading(request);
+        loadJourneys(request.key);
+      }
+      let stillBuilding = false;
+      const since = options.buildingSince || Date.now();
       try {
         const fetchParams = new URLSearchParams(request.key);
         if (options.force) fetchParams.set('refresh', '1');
-        const response = await fetch(`/api/v2/ops-dashboard?${fetchParams.toString()}`, { cache: 'no-store', signal: controller.signal });
-        const payload = await response.json();
+        const response = await fetch(`/api/v2/dashboard-data?${fetchParams.toString()}`, { cache: 'no-store', signal: controller.signal });
+        const payload = await readJson(response);
         if (requestId !== state.requestSeq || request.key !== state.activeRequestKey) {
+          return;
+        }
+        if (!payload) {
+          throw new Error(`服务器没有返回看板数据（HTTP ${response.status}），可能是请求超时，请稍后点“刷新”重试`);
+        }
+        if (response.status === 202 && (payload.error || {}).code === 'BUILDING') {
+          // The server keeps building in the background; ask again shortly without resetting the page.
+          stillBuilding = true;
+          const waiting = /内存/.test((payload.error || {}).message || '') ? '服务器内存紧张，稍后自动生成' : `正在生成 ${request.label} 数据`;
+          $('#freshnessText').textContent = `${waiting} · 已等待 ${Math.round((Date.now() - since) / 1000)} 秒`;
+          window.setTimeout(() => {
+            if (requestId === state.requestSeq && request.key === state.activeRequestKey) {
+              loadDashboard(selection, { ...options, buildingSince: since });
+            }
+          }, 3000);
           return;
         }
         if (!response.ok || !payload.success) {
@@ -1709,10 +2680,19 @@
         if (!responseMatchesRequest(payload.data || {}, request)) {
           throw new Error('接口返回范围与当前筛选不一致，已拒绝渲染这批数据');
         }
+        await opsChartsReady;
+        if (requestId !== state.requestSeq || request.key !== state.activeRequestKey) return;
         state.data = payload.data;
-        state.responseCache.set(request.key, { cachedAt: Date.now(), data: payload.data });
         render(payload.data);
-        scheduleDashboardPrefetch();
+        // An expired or earlier copy was served while the server rebuilds; pick up the fresh numbers quietly.
+        const followUps = options.followUps || 0;
+        if ((payload.data.meta || {}).refreshing && followUps < 12) {
+          window.setTimeout(() => {
+            if (requestId === state.requestSeq && request.key === state.activeRequestKey) {
+              loadDashboard(selection, { quiet: true, followUps: followUps + 1 });
+            }
+          }, followUps ? 10000 : 5000);
+        }
       } catch (error) {
         if (error && error.name === 'AbortError') {
           return;
@@ -1723,7 +2703,7 @@
         $('#errorBox').textContent = error.message || String(error);
         $('#errorBox').style.display = 'block';
       } finally {
-        if (requestId === state.requestSeq && request.key === state.activeRequestKey) {
+        if (!stillBuilding && requestId === state.requestSeq && request.key === state.activeRequestKey) {
           $('#dashboardRoot').classList.remove('loading');
           if (state.abortController === controller) {
             state.abortController = null;
@@ -1811,11 +2791,46 @@
       return `${text.slice(0, keep)}…${text.slice(-keep)}`;
     }
 
-    function jobStatusClass(value) {
-      const text = String(value || '');
-      if (text.includes('仍失败') || text === '失败') return 'bad';
-      if (text.includes('兜底') || text === '运行中' || text === '排队中') return 'warn';
-      return 'good';
+    function summarizeJobRows(rows) {
+      const priority = ['弹幕内容分析', '字幕深度分析', '评论联合分析', '全量综合分析'];
+      const summary = new Map();
+      (rows || []).forEach((item) => {
+        const kind = item.kind || '未知任务';
+        const status = item.status || '';
+        const count = Number(item.count || 0);
+        if (!summary.has(kind)) {
+          summary.set(kind, {
+            kind,
+            total: 0,
+            direct_success: 0,
+            fallback_success: 0,
+            failed: 0,
+          });
+        }
+        const target = summary.get(kind);
+        target.total += count;
+        if (status === '直接成功') {
+          target.direct_success += count;
+        } else if (status === '兜底后成功') {
+          target.fallback_success += count;
+        } else if (status.includes('失败')) {
+          target.failed += count;
+        }
+      });
+      return Array.from(summary.values()).sort((a, b) => {
+        const aIndex = priority.indexOf(a.kind);
+        const bIndex = priority.indexOf(b.kind);
+        const normalizedA = aIndex === -1 ? priority.length : aIndex;
+        const normalizedB = bIndex === -1 ? priority.length : bIndex;
+        if (normalizedA !== normalizedB) return normalizedA - normalizedB;
+        return b.total - a.total || a.kind.localeCompare(b.kind, 'zh-Hans-CN');
+      });
+    }
+
+    function jobCountBadge(value, className) {
+      const count = Number(value || 0);
+      if (!count) return '0';
+      return `<span class="tag ${className}">${formatNumber(count)}</span>`;
     }
 
     function localDate(offsetDays = 0) {
@@ -1844,6 +2859,14 @@
         loadDashboard(Number(button.dataset.days));
       });
     });
+    $$('.site-filter button').forEach((button) => {
+      button.addEventListener('click', () => {
+        state.site = ['all', 'cn', 'en'].includes(button.dataset.site) ? button.dataset.site : 'all';
+        localStorage.setItem(SITE_FILTER_STORAGE_KEY, state.site);
+        updateRangeControls();
+        loadDashboard(currentSelection(), { force: true });
+      });
+    });
     $$('.segmented button[data-behavior-mode]').forEach((button) => {
       button.addEventListener('click', () => {
         state.behaviorMode = button.dataset.behaviorMode || 'server';
@@ -1856,6 +2879,13 @@
         if (state.data) renderBvidPanel(state.data);
       });
     });
+    $$('.segmented button[data-token-view]').forEach((button) => {
+      button.addEventListener('click', () => {
+        state.tokenUsageView = button.dataset.tokenView || 'io';
+        if (state.data) renderTokenUsage(state.data);
+        resizeChartsSoon();
+      });
+    });
     $('#applyDateButton').addEventListener('click', () => {
       const startDate = $('#startDate').value;
       const endDate = $('#endDate').value;
@@ -1866,20 +2896,13 @@
       }
       loadDashboard({ startDate, endDate });
     });
-    $('#adminIpApply').addEventListener('click', applyAdminFilter);
-    $('#adminIpEnabled').addEventListener('change', applyAdminFilter);
-    $('#adminIpInput').addEventListener('keydown', (event) => {
-      if (event.key === 'Enter') {
-        applyAdminFilter();
-      }
-    });
     $('#refreshButton').addEventListener('click', () => loadDashboard(currentSelection(), { force: true }));
+    $('#excludeCurrentIp').addEventListener('change', () => loadDashboard(currentSelection()));
     window.addEventListener('resize', debounce(() => {
       Object.values(state.charts).forEach((instance) => instance && instance.resize());
     }, 160));
     $('#startDate').value = localDate(-29);
     $('#endDate').value = localDate(0);
-    loadAdminFilterPrefs();
     loadDashboard(30);
   </script>
 </body>

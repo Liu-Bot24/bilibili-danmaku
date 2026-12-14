@@ -1,0 +1,16 @@
+<div class="plugin-head">
+    <h1 id="pluginTitle">{{ 'Bilibili Browser Extensions' if current_lang == 'en' else 'B站浏览器插件' }}</h1>
+    <p>{{ 'Choose an extension to view its features and installation options.' if current_lang == 'en' else '选择需要的插件，查看功能介绍和安装方式。' }}</p>
+</div>
+<div class="plugin-catalog">
+    <a class="plugin-action" href="{{ url_for('plugin_detail_page', plugin_kind='subtitle') }}">
+        <h2>{{ 'bilibili Lite Subtitle Assistant' if current_lang == 'en' else 'bilibili轻量字幕助手' }}</h2>
+        <p>{{ 'View, search, copy, download and translate available subtitles on Bilibili video pages.' if current_lang == 'en' else '在 B站视频页查看、搜索、复制、下载和翻译可用字幕。' }}</p>
+        <span>{{ 'View Subtitle Assistant →' if current_lang == 'en' else '查看字幕助手 →' }}</span>
+    </a>
+    <a class="plugin-action" id="commentPluginTitle" href="{{ url_for('plugin_detail_page', plugin_kind='comments') }}">
+        <h2>{{ 'bilibili Comment Export Assistant' if current_lang == 'en' else 'bilibili评论导出助手' }}</h2>
+        <p>{{ 'Capture, search and export comments and replies as Markdown or JSON.' if current_lang == 'en' else '抓取、搜索和导出评论及楼中楼回复，支持 Markdown 和 JSON。' }}</p>
+        <span>{{ 'View Comment Export Assistant →' if current_lang == 'en' else '查看评论导出助手 →' }}</span>
+    </a>
+</div>

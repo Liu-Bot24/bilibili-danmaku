@@ -1,0 +1,153 @@
+/* Ops dashboard in theme B: same layout, the front page's night bar, pink/blue accents and dark "screen" strips. */
+:root[data-theme="b"] {
+  --bg: #f1f2f4;
+  --panel: #ffffff;
+  --panel-soft: #f4f6f8;
+  --ink: #18191c;
+  --muted: #61666d;
+  --line: #e3e5e7;
+  --line-soft: #eceef0;
+  --accent: #00aeec;
+  --accent-soft: rgba(0, 174, 236, 0.12);
+  --violet: #fb7299;
+  --b-night: #0c0e12;
+  --b-screen: #14171d;
+  --b-pink: #fb7299;
+  --b-line-dark: rgba(255, 255, 255, 0.1);
+  --b-muted-dark: rgba(255, 255, 255, 0.6);
+}
+
+[data-theme="b"] .topbar {
+  border-bottom: 0;
+  background: var(--b-night);
+  color: #fff;
+  backdrop-filter: none;
+}
+
+[data-theme="b"] .topbar .brand span,
+[data-theme="b"] .topbar .freshness,
+[data-theme="b"] .topbar .date-range span {
+  color: var(--b-muted-dark);
+}
+
+[data-theme="b"] .topbar .rangebar button,
+[data-theme="b"] .topbar .site-filter button,
+[data-theme="b"] .topbar .date-range input,
+[data-theme="b"] .topbar .date-apply,
+[data-theme="b"] .topbar .refresh-button,
+[data-theme="b"] .topbar .ip-filter {
+  border-color: var(--b-line-dark);
+  background: rgba(255, 255, 255, 0.06);
+  color: #fff;
+  color-scheme: dark;
+}
+
+[data-theme="b"] .topbar .rangebar button:hover,
+[data-theme="b"] .topbar .site-filter button:hover,
+[data-theme="b"] .topbar .date-apply:hover,
+[data-theme="b"] .topbar .refresh-button:hover {
+  border-color: rgba(255, 255, 255, 0.32);
+}
+
+[data-theme="b"] .topbar .rangebar button.active {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+[data-theme="b"] .topbar .site-filter button.active {
+  border-color: var(--b-pink);
+  background: var(--b-pink);
+}
+
+[data-theme="b"] .panel {
+  border-radius: 12px;
+}
+
+[data-theme="b"] .section-head h1::before,
+[data-theme="b"] .section-head h2::before {
+  content: "";
+  display: inline-block;
+  width: 4px;
+  height: 15px;
+  margin-right: 9px;
+  border-radius: 2px;
+  background: var(--b-pink);
+  vertical-align: -2px;
+}
+
+[data-theme="b"] .segmented button.active {
+  background: var(--accent);
+}
+
+/* The quality strip reads like the front page's video "screen". */
+[data-theme="b"] .quality-strip {
+  border-color: var(--b-screen);
+  background: var(--b-screen);
+  color: #fff;
+}
+
+[data-theme="b"] .quality-item {
+  border-right-color: var(--b-line-dark);
+}
+
+[data-theme="b"] .quality-item span,
+[data-theme="b"] .quality-item small {
+  color: var(--b-muted-dark);
+}
+
+[data-theme="b"] .quality-item strong {
+  color: #fff;
+}
+
+[data-theme="b"] .quality-item.is-warn strong {
+  color: #ff8fb1;
+}
+
+[data-theme="b"] .funnel-bar i {
+  background: rgba(251, 114, 153, 0.14);
+  border-right-color: var(--b-pink);
+}
+
+[data-theme="b"] .trace-list tbody tr.active {
+  background: rgba(0, 174, 236, 0.08);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* Login */
+[data-theme="b"] .ops-login {
+  background:
+    radial-gradient(ellipse 60% 50% at 50% 40%, #1d2633 0%, rgba(29, 38, 51, 0) 70%),
+    var(--b-night);
+  color: #fff;
+}
+
+[data-theme="b"] .ops-login main {
+  border-color: var(--b-line-dark);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.05);
+  box-shadow: 0 30px 60px rgba(0, 0, 0, 0.4);
+}
+
+[data-theme="b"] .ops-login .brand span,
+[data-theme="b"] .ops-login label {
+  color: var(--b-muted-dark);
+}
+
+[data-theme="b"] .ops-login input {
+  border-color: var(--b-line-dark);
+  background: rgba(0, 0, 0, 0.35);
+  color: #fff;
+}
+
+[data-theme="b"] .ops-login input:focus {
+  border-color: var(--b-pink);
+  outline-color: rgba(251, 114, 153, 0.25);
+}
+
+[data-theme="b"] .ops-login button {
+  background: var(--b-pink);
+}
+
+[data-theme="b"] .ops-login .error {
+  color: #ffb1aa;
+}

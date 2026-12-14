@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import os
 import sqlite3
@@ -95,7 +96,26 @@ def wait_for_job_state(db_path: Path, job_id: str, timeout_seconds: float = 20.0
 def assert_app_has_no_bootstrap_logic(app_path: Path) -> None:
     source = app_path.read_text(encoding="utf-8")
     assert_true("analysis-dispatcher" not in source, "app.py should not contain analysis-dispatcher startup logic")
-    assert_true("before_request" not in source, "app.py should not contain before_request startup logic")
+    tree = ast.parse(source)
+    forbidden_names = {"Thread", "Process", "Popen", "run_worker_loop", "run_analysis_job"}
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        is_before_request = any(
+            isinstance(decorator, ast.Attribute) and decorator.attr == "before_request"
+            for decorator in node.decorator_list
+        )
+        if not is_before_request:
+            continue
+        referenced_names = {
+            child.id for child in ast.walk(node) if isinstance(child, ast.Name)
+        } | {
+            child.attr for child in ast.walk(node) if isinstance(child, ast.Attribute)
+        }
+        assert_true(
+            not (referenced_names & forbidden_names),
+            f"before_request handler {node.name} must not start analysis workers",
+        )
 
 
 def build_env(temp_root: Path) -> dict[str, str]:
@@ -160,7 +180,7 @@ def main() -> None:
         print(f"worker return code: {proc.returncode}")
         print(f"worker stdout:\n{proc.stdout.rstrip()}")
         print(f"worker stderr:\n{proc.stderr.rstrip()}")
-        print("OK: worker.py --once claimed an unknown queued job and marked it failed; app.py has no analysis-dispatcher/before_request bootstrap logic.")
+        print("OK: worker.py --once claimed an unknown queued job and marked it failed; app.py has no request-time worker bootstrap logic.")
 
 
 if __name__ == "__main__":

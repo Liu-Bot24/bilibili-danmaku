@@ -22,6 +22,7 @@ from config import (
 )
 from danmaku_backend.services.llm_usage import record_llm_usage
 from logger import log_api, log_error, log_info
+from danmaku_backend.services import analytics_p1
 
 
 class LLMClient:
@@ -64,6 +65,15 @@ class LLMClient:
                 config = get_ai_config(provider_name)
             except RuntimeError:
                 log_error("文本分析服务配置不完整，正在尝试备用通道...")
+                failures.append(provider_name)
+                continue
+            prompt_chars = sum(len(message["content"]) for message in messages)
+            try:
+                prompt_limit = int(config.get("max_prompt_chars") or 0)
+            except (TypeError, ValueError):
+                prompt_limit = 0
+            if prompt_limit and prompt_chars > prompt_limit:
+                log_error("分析材料超过当前通道的上下文上限，正在尝试备用通道...")
                 failures.append(provider_name)
                 continue
 
@@ -121,13 +131,15 @@ class LLMClient:
                 break
             timeout = (connect_timeout, min(read_timeout, max(1.0, remaining)))
             try:
-                response = self._post_with_progress(
-                    config["endpoint"],
-                    headers=headers,
-                    json=payload,
-                    timeout=timeout,
-                    deadline=remaining,
-                    progress_interval=progress_interval,
+                response = analytics_p1.observe_call(
+                    lambda: self._post_with_progress(
+                        config["endpoint"], headers=headers, json=payload,
+                        timeout=timeout, deadline=remaining,
+                        progress_interval=progress_interval,
+                    ),
+                    provider=provider_name, model=str(config.get("model") or ""),
+                    retry_index=attempt,
+                    input_chars=sum(len(str(m.get("content") or "")) for m in (messages or []) if isinstance(m, dict)) if analytics_p1.enabled else 0,
                 )
                 if response.status_code in self.retry_statuses and attempt < max_retries:
                     time.sleep(min(retry_backoff, max(0.0, remaining)))

@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from typing import Any
+import hashlib
 from html import escape
 import hmac
+import ipaddress
 import json
 import logging
 from logging.handlers import RotatingFileHandler
-from queue import Empty
+import os
+from pathlib import Path
 import secrets
+import shutil
 import threading
 import time
 from datetime import datetime
@@ -17,7 +22,7 @@ import requests
 from flask import Flask, Response, g, jsonify, render_template, request, send_from_directory, stream_with_context
 from werkzeug.exceptions import Forbidden, HTTPException
 
-from config import get_analysis_config, get_app_access_token
+from config import get_analysis_config, get_app_access_token, get_secret_value
 from danmaku_backend.analysis.ai_analyzer import AIAnalyzer
 from danmaku_backend.analysis.comment_analysis import CommentJointAnalysis
 from danmaku_backend.analysis.deep_analysis import DeepAnalysis
@@ -25,12 +30,26 @@ from danmaku_backend.analysis.full_analysis import FullComprehensiveAnalysis
 from danmaku_backend.runtime.bootstrap import ensure_directories
 from danmaku_backend.runtime.logging_bus import set_job_event_writer
 from danmaku_backend.services.artifacts import default_store
-from danmaku_backend.services.analytics import build_ops_dashboard, record_client_event, record_request_event
-from danmaku_backend.services.baidu_submit import default_baidu_submitter
+from danmaku_backend.services.analytics import (
+    ANALYTICS_FORCE_REFRESH_MIN_SECONDS,
+    _date_keys_for_range as analytics_date_keys,
+    _ip_hash as analytics_ip_hash,
+    _is_bot,
+    cached_ops_dashboard,
+    ops_dashboard_built_at,
+    record_client_event,
+    record_request_event,
+)
 from danmaku_backend.services.bilibili import BILIBILI_HEADERS, extract_bvid, get_video_info
 from danmaku_backend.services.database import connect_state_db, ensure_state_db
 from danmaku_backend.services.downloads import get_danmaku
 from danmaku_backend.services.jobs import TERMINAL_STATUSES, default_job_store
+from danmaku_backend.services.ops_builder import build_failed as ops_build_failed
+from danmaku_backend.services.ops_builder import request_build as request_ops_build
+from danmaku_backend.services.ops_builder import waiting_for_memory as ops_waiting_for_memory
+from danmaku_backend.services.ops_extras import build_extras
+from danmaku_backend.services.ops_journeys import cached_journeys, visit_timeline
+from danmaku_backend.services.parse_log import record_parse_outcome
 from danmaku_backend.services.reports import default_report_store
 from danmaku_backend.services.stats import analyze_danmaku
 from danmaku_backend.settings import (
@@ -40,13 +59,15 @@ from danmaku_backend.settings import (
     MAX_UPLOAD_BYTES,
     STATE_DB_PATH,
 )
-from logger import log_error, log_queue
+from logger import log_error
+from danmaku_backend.services import analytics_p1
 
 
 app = Flask(__name__)
 app.static_folder = "static"
 app.static_url_path = "/static"
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
+analytics_p1.install(app)
 
 LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 log_formatter = logging.Formatter("%(asctime)s %(levelname)s: %(message)s")
@@ -66,15 +87,17 @@ _RATE_LIMITS = {
     "analysis": (12, 600),
     "upload": (20, 600),
     "maintenance": (6, 600),
+    "ops_login": (10, 600),
 }
+_OPS_COOKIE = "danmu_ops_session"
 _CSRF_COOKIE = "bili_danmaku_csrf"
 _CSRF_HEADER = "X-Bili-Danmaku-CSRF"
 SITE_BASE_URL = "https://danmu.liu-qi.cn"
 ENGLISH_SITE_BASE_URL = "https://en.danmu.liu-qi.cn"
 ENGLISH_HOSTS = {"en.danmu.liu-qi.cn"}
-PLUGIN_STORE_VERSION = "1.0.4"
-PLUGIN_DOWNLOAD_VERSION = "1.0.4"
-PLUGIN_DOWNLOAD_FILENAME = "bili-lite-subtitle-1.0.4.zip"
+PLUGIN_STORE_VERSION = "1.0.5"
+PLUGIN_DOWNLOAD_VERSION = "1.0.5"
+PLUGIN_DOWNLOAD_FILENAME = "bili-lite-subtitle-1.0.5.zip"
 PLUGIN_DOWNLOAD_PATH = f"/static/plugin/{PLUGIN_DOWNLOAD_FILENAME}"
 PLUGIN_CHROME_WEB_STORE_URL = "https://chromewebstore.google.com/detail/b-%E7%AB%99%E8%BD%BB%E9%87%8F%E5%AD%97%E5%B9%95%E5%8A%A9%E6%89%8B/ifhokpfhemfpnmgoajodifgamfbhioga"
 PLUGIN_GITHUB_URL = "https://github.com/Liu-Bot24/bili-lite-subtitle"
@@ -84,14 +107,71 @@ COMMENT_PLUGIN_DOWNLOAD_FILENAME = "bilibili-comment-capture-1.0.0.zip"
 COMMENT_PLUGIN_DOWNLOAD_PATH = f"/static/plugin/{COMMENT_PLUGIN_DOWNLOAD_FILENAME}"
 COMMENT_PLUGIN_CHROME_WEB_STORE_URL = "https://chromewebstore.google.com/detail/bilibili-comment-helper-c/emfgghgdlmihojemgbgljgibiagiohdj"
 COMMENT_PLUGIN_GITHUB_URL = "https://github.com/Liu-Bot24/bilibili-comment-capture"
+OPS_LOGIN_FAILURE_LIMIT = 30
+OPS_LOGIN_FAILURE_WINDOW = 10 * 60
+COVER_CACHE_SECONDS = 7 * 24 * 60 * 60
+COVER_CACHE_KEEP_SECONDS = 21 * 24 * 60 * 60
 INDEXNOW_KEY = "782ce4166c93b3da40b54acae9b34686"
 SOGOU_SITE_VERIFICATION = "d5smJSzPUQ"
+# No reliable content revision clock exists for these pages; lastmod is optional.
 SITEMAP_PAGES = (
-    {"path": "/", "lastmod": "2026-04-29", "changefreq": "weekly", "priority": "1.0"},
-    {"path": "/plugin", "lastmod": "2026-06-11", "changefreq": "monthly", "priority": "0.8"},
-    {"path": "/faq", "lastmod": "2026-04-29", "changefreq": "monthly", "priority": "0.8"},
+    {"path": "/", "changefreq": "weekly", "priority": "1.0"},
+    {"path": "/plugin", "changefreq": "monthly", "priority": "0.8"},
+    {"path": "/plugin/subtitle", "changefreq": "monthly", "priority": "0.8"},
+    {"path": "/plugin/comments", "changefreq": "monthly", "priority": "0.8"},
+    {"path": "/faq", "changefreq": "monthly", "priority": "0.8"},
 )
 set_job_event_writer(default_job_store.add_event)
+
+
+def _database_health_ok() -> bool:
+    try:
+        with connect_state_db(STATE_DB_PATH) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'jobs'"
+            ).fetchone()
+        return bool(row)
+    except Exception:
+        return False
+
+
+def _worker_health_ok() -> bool:
+    try:
+        worker_pid = int((STATE_DB_PATH.parent / "worker.lock").read_text(encoding="utf-8").strip())
+        if worker_pid <= 0:
+            return False
+        os.kill(worker_pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _storage_health_ok() -> bool:
+    try:
+        usage = shutil.disk_usage(STATE_DB_PATH.parent)
+        return usage.free >= max(256 * 1024 * 1024, int(usage.total * 0.03))
+    except OSError:
+        return False
+
+
+def _memory_health() -> dict[str, bool]:
+    meminfo_path = Path("/proc/meminfo")
+    if not meminfo_path.exists():
+        return {"memory": True, "swap": True}
+    try:
+        values = {}
+        for line in meminfo_path.read_text(encoding="utf-8").splitlines():
+            key, _, raw_value = line.partition(":")
+            values[key] = int((raw_value.strip().split() or ["0"])[0])
+        available_kb = values.get("MemAvailable", 0)
+        swap_total_kb = values.get("SwapTotal", 0)
+        swap_free_kb = values.get("SwapFree", 0)
+        swap_ok = swap_total_kb <= 0 or swap_free_kb / swap_total_kb >= 0.05
+        return {"memory": available_kb >= 128 * 1024, "swap": swap_ok}
+    except (OSError, ValueError):
+        return {"memory": False, "swap": False}
 
 
 def _request_language() -> str:
@@ -157,6 +237,7 @@ def _record_request_analytics(response):
         duration_ms = (time.perf_counter() - started_at) * 1000
     try:
         record_request_event(request, response, duration_ms)
+        analytics_p1.request_finished(request, response, duration_ms)
     except Exception:
         app.logger.exception("Request analytics write failed")
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -422,6 +503,12 @@ ENGLISH_UI_REPLACEMENTS = (
     ("分享", "Shares"),
     ("视频简介", "Description"),
     ("弹幕统计图表", "Danmaku charts"),
+    ("高能时刻与高频弹幕", "Peak moments and repeated danmaku"),
+    ("相近写法合并计数，按出现次数排序。", "Similar spellings are counted together, most frequent first."),
+    ("高能时刻", "Peak moments"),
+    ("高频弹幕", "Repeated danmaku"),
+    ("关键时刻", "Key Moments"),
+    ("自动化请求不提供弹幕解析", "Danmaku parsing is not available to automated clients"),
     ("弹幕密度分布", "Danmaku Density"),
     ("弹幕词云", "Danmaku Word Cloud"),
     ("弹幕高频词云", "High-frequency danmaku word cloud"),
@@ -547,6 +634,31 @@ def _client_ip() -> str:
     return forwarded_for.split(",", 1)[0].strip() or request.remote_addr or "unknown"
 
 
+def _dashboard_viewer_ip() -> str | None:
+    # Nginx overwrites X-Real-IP with its connection peer and the app listens on loopback.
+    # The first X-Forwarded-For entry can be supplied by a client, so do not use it here.
+    value = request.headers.get("X-Real-IP") or request.remote_addr or ""
+    try:
+        return str(ipaddress.ip_address(value.strip()))
+    except ValueError:
+        return None
+
+
+def _dashboard_filter_ip() -> str | None:
+    """The address this viewer's own visits are recorded under, for the dashboard's "exclude my visits" filter.
+
+    Behind the CDN the peer nginx sees is an edge node, a different one from request to request:
+    it matches none of the viewer's recorded visits and gave every poll of one page a view of its
+    own to build. Visits are recorded under the client address the CDN reports (_client_ip), so
+    the filter uses that. A client can choose this value, which is why it only selects statistics
+    here; access control keeps to the peer address (_dashboard_viewer_ip).
+    """
+    try:
+        return str(ipaddress.ip_address(_client_ip()))
+    except ValueError:
+        return _dashboard_viewer_ip()
+
+
 def _same_origin_request() -> bool:
     origin = request.headers.get("Origin")
     host_url = request.host_url.rstrip("/")
@@ -640,6 +752,10 @@ def _guard_post(kind: str, *, require_operator_token: bool = False):
     return None
 
 
+def _is_crawler_request() -> bool:
+    return _is_bot(request.headers.get("User-Agent", "")) and not _valid_app_token()
+
+
 def _guard_read():
     if _valid_app_token() or _same_origin_request() or request.cookies.get(_CSRF_COOKIE):
         return None
@@ -718,8 +834,10 @@ def _start_analysis_job(
             "site": _request_site(),
             "host": _request_host(),
             "analysis_options": analysis_options or {},
+            **analytics_p1.payload_fields(request, bvid, analysis_id, kind, analysis_options),
         },
     )
+    analytics_p1.task_created(job)
     return job
 
 
@@ -899,37 +1017,12 @@ def _prepare_full_analysis_bundle(
     }
 
 
-def generate_logs():
-    started_at = time.monotonic()
-    last_keepalive = 0.0
-    try:
-        while time.monotonic() - started_at < LOG_STREAM_MAX_AGE_SECONDS:
-            sent = False
-            while True:
-                try:
-                    log_item = log_queue.get_nowait()
-                except Empty:
-                    break
-                app.logger.info("Sending log: %s", log_item)
-                yield f"data: {json.dumps(log_item, ensure_ascii=False)}\n\n"
-                sent = True
-
-            now = time.monotonic()
-            if not sent and now - last_keepalive >= 15:
-                yield ": keep-alive\n\n"
-                last_keepalive = now
-            time.sleep(0.1)
-    except GeneratorExit:
-        pass
-    except Exception as exc:
-        app.logger.error("Log generation error: %s", exc)
-
-
 def generate_job_logs(job_id: str):
     offset = 0
     last_keepalive = 0.0
+    started_at = time.monotonic()
     try:
-        while True:
+        while time.monotonic() - started_at < LOG_STREAM_MAX_AGE_SECONDS:
             events, offset = default_job_store.read_events(job_id, offset)
             for event in events:
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
@@ -956,7 +1049,14 @@ def generate_job_logs(job_id: str):
 def logs():
     _guard_read()
 
+    # Only per-job streams: the process-wide log queue carries other visitors' videos.
     job_id = (request.args.get("job_id") or "").strip()
+    try:
+        job = default_job_store.get(job_id) if job_id else None
+    except ValueError:
+        job = None
+    if not job:
+        return jsonify({"success": False, "message": "缺少有效的任务编号"}), 400
     remote_ip = _client_ip()
     with _log_clients_lock:
         if _log_clients[remote_ip] >= LOG_STREAM_MAX_PER_IP:
@@ -965,10 +1065,7 @@ def logs():
 
     def wrapped():
         try:
-            if job_id:
-                yield from generate_job_logs(job_id)
-            else:
-                yield from generate_logs()
+            yield from generate_job_logs(job_id)
         finally:
             with _log_clients_lock:
                 _log_clients[remote_ip] = max(0, _log_clients[remote_ip] - 1)
@@ -1018,6 +1115,23 @@ def plugin_page():
     )
 
 
+@app.route("/plugin/<plugin_kind>/")
+def plugin_detail_trailing_slash(plugin_kind):
+    if plugin_kind not in ("subtitle", "comments"):
+        return render_template("404.html"), 404
+    return Response("", status=301, headers={"Location": f"{_site_base_url()}/plugin/{plugin_kind}"})
+
+
+@app.route("/plugin/<plugin_kind>")
+def plugin_detail_page(plugin_kind):
+    if plugin_kind not in ("subtitle", "comments"):
+        return render_template("404.html"), 404
+    return _render_frontend(
+        "index.html", is_result_page=False, is_plugin_page=True,
+        plugin_kind=plugin_kind, initial_bvid="", initial_report_id="",
+    )
+
+
 @app.route("/favicon.ico")
 def favicon_ico():
     response = send_from_directory(app.static_folder, "favicon.svg", mimetype="image/svg+xml")
@@ -1025,9 +1139,113 @@ def favicon_ico():
     return response
 
 
-@app.route("/ops", strict_slashes=False)
+def _ops_allowed_ips() -> set[str]:
+    raw = os.getenv("BILI_DANMAKU_OPS_ALLOW_IPS") or get_secret_value("BILI_DANMAKU_OPS_ALLOW_IPS")
+    allowed = {"127.0.0.1", "::1"}
+    for item in str(raw or "").replace(";", ",").split(","):
+        try:
+            allowed.add(str(ipaddress.ip_address(item.strip())))
+        except ValueError:
+            continue
+    return allowed
+
+
+def _ops_passcode_hash() -> str:
+    # "pbkdf2_sha256$<iterations>$<salt hex>$<digest hex>", kept in the secrets file, never in code.
+    return (os.getenv("BILI_DANMAKU_OPS_PASSCODE_HASH") or get_secret_value("BILI_DANMAKU_OPS_PASSCODE_HASH")).strip()
+
+
+def _ops_passcode_matches(provided: str) -> bool:
+    try:
+        scheme, iterations, salt, digest = _ops_passcode_hash().split("$")
+        if scheme != "pbkdf2_sha256":
+            return False
+        candidate = hashlib.pbkdf2_hmac("sha256", provided.encode("utf-8"), bytes.fromhex(salt), int(iterations)).hex()
+    except ValueError:
+        return False
+    return hmac.compare_digest(candidate, digest)
+
+
+def _ops_session_value() -> str:
+    # Rotating either the operator token or the passcode signs every session out.
+    key = (get_app_access_token() or _ops_passcode_hash()).encode("utf-8")
+    return hmac.new(key, b"danmu-ops-session-v2:" + _ops_passcode_hash().encode("utf-8"), "sha256").hexdigest()
+
+
+def _ops_authorized() -> bool:
+    if _dashboard_viewer_ip() in _ops_allowed_ips():
+        return True
+    if not (get_app_access_token() or _ops_passcode_hash()):
+        return False
+    if _valid_app_token():
+        return True
+    return hmac.compare_digest(request.cookies.get(_OPS_COOKIE, ""), _ops_session_value())
+
+
+def _ops_login_failures_ok(record: bool = False) -> bool:
+    """Site-wide cap on failed logins, so a 6-digit passcode cannot be walked from many IPs."""
+    now = time.time()
+    try:
+        _ensure_rate_limit_db()
+        with connect_state_db(STATE_DB_PATH) as conn:
+            if record:
+                conn.execute("INSERT INTO request_rate_limits(client_key, kind, ts) VALUES ('*', 'ops_login_fail', ?)", (now,))
+                return True
+            count = conn.execute(
+                "SELECT COUNT(*) FROM request_rate_limits WHERE client_key = '*' AND kind = 'ops_login_fail' AND ts >= ?",
+                (now - OPS_LOGIN_FAILURE_WINDOW,),
+            ).fetchone()[0]
+        return int(count) < OPS_LOGIN_FAILURE_LIMIT
+    except Exception:
+        app.logger.exception("ops login failure counter unavailable")
+        return False
+
+
+def _ops_login_page(message: str = "", status: int = 200):
+    response = app.make_response((render_template("ops_login.html", message=message), status))
+    return _noindex_response(response)
+
+
+@app.route("/dashboard", strict_slashes=False)
 def ops_dashboard_page():
+    if not _ops_authorized():
+        return _ops_login_page()
     response = app.make_response(render_template("ops_dashboard.html"))
+    response.headers["Cache-Control"] = "no-store"
+    return _noindex_response(response)
+
+
+@app.route("/dashboard/login", methods=["POST"])
+def ops_login():
+    if not _same_origin_request():
+        return _ops_login_page("请求来源不允许", 403)
+    if not _rate_limit("ops_login") or not _ops_login_failures_ok():
+        return _ops_login_page("尝试次数过多，请稍后再试", 429)
+    token = get_app_access_token()
+    provided = request.form.get("token", "").strip()
+    accepted = bool(provided) and (
+        _ops_passcode_matches(provided) or bool(token and hmac.compare_digest(provided, token))
+    )
+    if not accepted:
+        _ops_login_failures_ok(record=True)
+        return _ops_login_page("口令不正确", 403)
+    response = app.make_response(("", 303, {"Location": "/dashboard"}))
+    response.set_cookie(
+        _OPS_COOKIE,
+        _ops_session_value(),
+        max_age=30 * 24 * 60 * 60,
+        secure=request.is_secure or request.headers.get("X-Forwarded-Proto", "").lower() == "https",
+        httponly=True,
+        samesite="Strict",
+        path="/",
+    )
+    return _noindex_response(response)
+
+
+@app.route("/dashboard/logout", methods=["POST"])
+def ops_logout():
+    response = app.make_response(("", 303, {"Location": "/dashboard"}))
+    response.delete_cookie(_OPS_COOKIE, path="/")
     return _noindex_response(response)
 
 
@@ -1039,10 +1257,10 @@ def robots_txt():
             "User-agent: *",
             "Allow: /",
             "Disallow: /logs",
-            "Disallow: /ops",
+            "Disallow: /dashboard",
             "Disallow: /api/",
-            "Disallow: /api/v2/ops-dashboard",
-            "Disallow: /api/v2/ops-events",
+            "Disallow: /api/v2/dashboard-data",
+            "Disallow: /api/v2/dashboard-events",
             "Disallow: /download",
             "Disallow: /downloads/",
             "Disallow: /upload_subtitle",
@@ -1070,11 +1288,20 @@ def sitemap_xml():
                 [
                     "  <url>",
                     f"    <loc>{loc}</loc>",
-                    f"    <lastmod>{page['lastmod']}</lastmod>",
                     f"    <changefreq>{page['changefreq']}</changefreq>",
                     f"    <priority>{page['priority']}</priority>",
                     "  </url>",
                 ]
+            )
+        )
+    for showcase in default_report_store.persistent_reports():
+        loc = escape(f"{site_base_url}/result?bvid={showcase['bvid']}&report={showcase['report_id']}", quote=True)
+        lastmod = showcase["updated_at"][:10]
+        url_blocks.append(
+            "\n".join(
+                ["  <url>", f"    <loc>{loc}</loc>"]
+                + ([f"    <lastmod>{lastmod}</lastmod>"] if len(lastmod) == 10 else [])
+                + ["    <changefreq>yearly</changefreq>", "    <priority>0.5</priority>", "  </url>"]
             )
         )
     content = "\n".join(
@@ -1089,6 +1316,11 @@ def sitemap_xml():
     return Response(content, content_type="application/xml; charset=utf-8")
 
 
+@app.route("/sitemap-google.xml")
+def sitemap_google_xml():
+    return sitemap_xml()
+
+
 @app.route(f"/{INDEXNOW_KEY}.txt")
 def indexnow_key_file():
     return Response(f"{INDEXNOW_KEY}\n", content_type="text/plain; charset=utf-8")
@@ -1099,11 +1331,61 @@ def sogou_site_verification():
     return Response(f"{SOGOU_SITE_VERIFICATION}\n", content_type="text/plain; charset=utf-8")
 
 
+def _cover_cache_paths(bvid: str) -> tuple[Path, Path]:
+    folder = STATE_DB_PATH.parent / "cover-cache"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / f"{bvid}.img", folder / f"{bvid}.type"
+
+
+def _cached_cover_response(bvid: str, max_age_seconds: float | None):
+    image_path, type_path = _cover_cache_paths(bvid)
+    try:
+        age = time.time() - image_path.stat().st_mtime
+        if max_age_seconds is not None and age > max_age_seconds:
+            return None
+        content_type = type_path.read_text(encoding="utf-8").strip() or "image/jpeg"
+        response = Response(image_path.read_bytes(), mimetype=content_type)
+    except OSError:
+        return None
+    response.headers["Cache-Control"] = "public, max-age=21600"
+    return response
+
+
+def _store_cover(bvid: str, content: bytes, content_type: str) -> None:
+    image_path, type_path = _cover_cache_paths(bvid)
+    try:
+        tmp_path = image_path.with_suffix(".tmp")
+        tmp_path.write_bytes(content)
+        type_path.write_text(content_type, encoding="utf-8")
+        os.replace(tmp_path, image_path)
+    except OSError as exc:
+        app.logger.info("video cover cache write failed for %s: %s", bvid, exc)
+        return
+    _prune_cover_cache(image_path.parent)
+
+
+def _prune_cover_cache(folder: Path) -> None:
+    stamp = folder / ".last_prune"
+    now = time.time()
+    try:
+        if stamp.exists() and now - stamp.stat().st_mtime < 24 * 60 * 60:
+            return
+        stamp.touch()
+        for path in folder.iterdir():
+            if path.name != stamp.name and now - path.stat().st_mtime > COVER_CACHE_KEEP_SECONDS:
+                path.unlink()
+    except OSError as exc:
+        app.logger.info("video cover cache prune failed: %s", exc)
+
+
 @app.route("/api/v2/video-cover/<bvid>.jpg")
 def video_cover(bvid):
     bvid = extract_bvid(bvid or "")
     if not bvid:
         return jsonify({"success": False, "message": "未找到有效的BV号"}), 400
+    cached = _cached_cover_response(bvid, COVER_CACHE_SECONDS)
+    if cached is not None:
+        return cached
     video_info = get_video_info(bvid)
     source_url = ""
     if video_info:
@@ -1126,10 +1408,16 @@ def video_cover(bvid):
         upstream.raise_for_status()
     except Exception as exc:
         app.logger.info("video cover proxy failed for %s: %s", bvid, exc)
+        stale = _cached_cover_response(bvid, None)
+        if stale is not None:
+            return stale
         return jsonify({"success": False, "message": "封面加载失败"}), 502
 
-    content_type = upstream.headers.get("Content-Type") or "image/jpeg"
-    response = Response(upstream.content, mimetype=content_type.split(";", 1)[0])
+    content_type = (upstream.headers.get("Content-Type") or "image/jpeg").split(";", 1)[0]
+    if not content_type.startswith("image/"):
+        return jsonify({"success": False, "message": "封面加载失败"}), 502
+    _store_cover(bvid, upstream.content, content_type)
+    response = Response(upstream.content, mimetype=content_type)
     response.headers["Cache-Control"] = "public, max-age=21600"
     return response
 
@@ -1140,6 +1428,7 @@ def _render_frontend(
     is_result_page: bool,
     is_faq_page: bool = False,
     is_plugin_page: bool = False,
+    plugin_kind: str = "",
     initial_bvid: str,
     initial_report_id: str,
 ):
@@ -1166,11 +1455,14 @@ def _render_frontend(
         report_preview,
         language=language,
         site_base_url=site_base_url,
+        video_info=report_video_info,
+        plugin_kind=plugin_kind,
     )
     html = render_template(
         template_name,
         client_csrf_token=csrf_token,
         analysis_config=get_analysis_config(),
+        analytics_p1_enabled=analytics_p1.enabled,
         report_config=default_report_store.public_config(),
         faq_items=FAQ_CONTENT_EN if language == "en" else FAQ_CONTENT,
         plugin_info={
@@ -1194,6 +1486,7 @@ def _render_frontend(
         is_result_page=is_result_page,
         is_faq_page=is_faq_page,
         is_plugin_page=is_plugin_page,
+        plugin_kind=plugin_kind,
         initial_bvid=render_initial_bvid,
         initial_report_id=initial_report_id,
         seo=seo_context,
@@ -1201,6 +1494,8 @@ def _render_frontend(
     if language == "en":
         html = _apply_english_html_overlay(html)
     response = app.make_response(html)
+    if str(seo_context.get("robots") or "").startswith("noindex"):
+        response.headers["X-Robots-Tag"] = "noindex, follow"
     response.set_cookie(
         _CSRF_COOKIE,
         csrf_token,
@@ -1213,9 +1508,76 @@ def _render_frontend(
 
 
 def _apply_english_html_overlay(html: str) -> str:
-    for source, target in sorted(ENGLISH_UI_REPLACEMENTS, key=lambda item: len(item[0]), reverse=True):
+    for source, target in _ENGLISH_REPLACEMENTS_BY_LENGTH:
         html = html.replace(source, target)
     return html
+
+
+SITE_THEMES = ("b", "original")
+
+
+@app.template_global()
+def site_theme() -> str:
+    """Theme B (dark) is the site look; BILI_DANMAKU_THEME=original switches back without a redeploy."""
+    configured = os.getenv("BILI_DANMAKU_THEME", "b").strip().lower()
+    return configured if configured in SITE_THEMES else "b"
+
+
+_ENGLISH_REPLACEMENTS_BY_LENGTH = sorted(ENGLISH_UI_REPLACEMENTS, key=lambda item: len(item[0]), reverse=True)
+_ASSET_VERSIONS: dict[str, tuple[int, str]] = {}
+_APP_SCRIPTS: dict[str, tuple[int, bytes, str]] = {}
+
+
+def _asset_version(filename: str) -> str:
+    path = Path(app.static_folder) / filename
+    try:
+        stamp = path.stat().st_mtime_ns
+    except OSError:
+        return "missing"
+    cached = _ASSET_VERSIONS.get(filename)
+    if cached and cached[0] == stamp:
+        return cached[1]
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+    _ASSET_VERSIONS[filename] = (stamp, digest)
+    return digest
+
+
+@app.template_global()
+def asset_url(filename: str) -> str:
+    return f"/static/{filename}?v={_asset_version(filename)}"
+
+
+def _app_script(language: str) -> tuple[bytes, str]:
+    # The page script carries UI strings; the English build reuses the page's replacement table.
+    path = Path(app.static_folder) / "app" / "app.js"
+    stamp = path.stat().st_mtime_ns
+    cached = _APP_SCRIPTS.get(language)
+    if cached and cached[0] == stamp:
+        return cached[1], cached[2]
+    text = path.read_text(encoding="utf-8")
+    if language == "en":
+        text = _apply_english_html_overlay(text)
+    body = text.encode("utf-8")
+    digest = hashlib.sha256(body).hexdigest()[:12]
+    _APP_SCRIPTS[language] = (stamp, body, digest)
+    return body, digest
+
+
+@app.template_global()
+def app_script_url() -> str:
+    language = _request_language()
+    return f"/assets/app.{language}.js?v={_app_script(language)[1]}"
+
+
+@app.route("/assets/app.<language>.js")
+def app_script(language):
+    if language not in {"zh", "en"}:
+        return render_template("404.html"), 404
+    body, digest = _app_script(language)
+    response = Response(body, mimetype="application/javascript")
+    versioned = request.args.get("v") == digest
+    response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if versioned else "public, max-age=300"
+    return response
 
 
 def _load_report_preview(is_result_page: bool, initial_report_id: str) -> dict | None:
@@ -1237,6 +1599,8 @@ def _build_seo_context(
     *,
     language: str = "zh",
     site_base_url: str = SITE_BASE_URL,
+    video_info: dict | None = None,
+    plugin_kind: str = "",
 ) -> dict:
     is_english = language == "en"
     home_title = (
@@ -1252,7 +1616,7 @@ def _build_seo_context(
     home_keywords = (
         "Bilibili danmaku viewer,Bilibili comments downloader,danmaku download,BV danmaku search,danmaku word cloud,AI danmaku analysis,Bilibili audience analysis"
         if is_english
-        else "B站弹幕查询,Bilibili弹幕解析,B站弹幕下载,弹幕分析,BV号弹幕查询,B站视频弹幕导出,弹幕词云,AI弹幕分析,免费弹幕查询,免费弹幕下载,免费B站弹幕查询,免费B站弹幕下载,免费Bilibili弹幕查询,免费Bilibili弹幕下载"
+        else "B站弹幕查询,B站弹幕下载,Bilibili弹幕解析,弹幕分析,BV号弹幕查询,弹幕导出CSV,弹幕词云,AI弹幕分析"
     )
     home_url = f"{site_base_url}/"
     default_share_image_url = f"{site_base_url}/static/og-default.jpg"
@@ -1284,6 +1648,13 @@ def _build_seo_context(
                 if is_english
                 else "B站弹幕查询、解析、下载和 AI 分析工具，支持 BV 号与 Bilibili 视频链接。"
             ),
+            "featureList": (
+                ["Danmaku CSV/TXT download", "Density, peak moments and word cloud", "AI danmaku analysis", "Subtitle and comment joint analysis"]
+                if is_english
+                else ["弹幕 CSV/TXT 下载", "弹幕密度、高能时刻与词云", "AI 弹幕内容分析", "字幕与评论联合分析"]
+            ),
+            "offers": {"@type": "Offer", "price": "0", "priceCurrency": "CNY"},
+            "isAccessibleForFree": True,
             "inLanguage": "en-US" if is_english else "zh-CN",
         },
     }
@@ -1340,7 +1711,7 @@ def _build_seo_context(
                                 "item": {
                                     "@type": "SoftwareApplication",
                                     "name": "bilibili Lite Subtitle Assistant" if is_english else "bilibili轻量字幕助手",
-                                    "url": plugin_url,
+                                    "url": f"{site_base_url}/plugin/subtitle",
                                     "downloadUrl": f"{site_base_url}{PLUGIN_DOWNLOAD_PATH}",
                                     "softwareVersion": PLUGIN_DOWNLOAD_VERSION,
                                     "applicationCategory": "BrowserApplication",
@@ -1363,7 +1734,7 @@ def _build_seo_context(
                                 "item": {
                                     "@type": "SoftwareApplication",
                                     "name": "bilibili Comment Export Assistant" if is_english else "bilibili评论导出助手",
-                                    "url": plugin_url,
+                                    "url": f"{site_base_url}/plugin/comments",
                                     "downloadUrl": f"{site_base_url}{COMMENT_PLUGIN_DOWNLOAD_PATH}",
                                     "softwareVersion": COMMENT_PLUGIN_DOWNLOAD_VERSION,
                                     "applicationCategory": "BrowserApplication",
@@ -1385,6 +1756,23 @@ def _build_seo_context(
                 },
             }
         )
+        if plugin_kind in ("subtitle", "comments"):
+            items = context["structured_data"]["mainEntity"]["itemListElement"]
+            product = dict(items[0 if plugin_kind == "subtitle" else 1]["item"])
+            description = (
+                ("View, search, copy, download and translate available Bilibili subtitles with this Chrome extension. Includes installation, downloads and source code."
+                 if is_english else "B站轻量字幕浏览器插件，可查看、搜索、复制、下载和翻译可用字幕。提供 Chrome 商店安装、插件包下载和开源代码。")
+                if plugin_kind == "subtitle" else
+                ("Capture Bilibili comments and replies, search and copy them, and export Markdown or JSON. Includes Chrome installation, downloads and source code."
+                 if is_english else "B站评论导出浏览器插件，支持抓取置顶评论、一级评论和楼中楼回复，搜索、复制并导出 Markdown 或 JSON。提供安装、下载和开源代码。")
+            )
+            product.update({"@context": "https://schema.org", "description": description,
+                            "inLanguage": "en-US" if is_english else "zh-CN"})
+            title = product["name"] + (" | Xiaoliu BOT danmuku" if is_english else "｜小刘BOT danmuku")
+            context.update({"title": title, "description": description,
+                            "keywords": product["name"], "canonical_url": product["url"],
+                            "og_url": product["url"], "alternates": _alternate_links("/plugin/" + plugin_kind),
+                            "structured_data": product})
         return context
 
     if is_faq_page:
@@ -1402,7 +1790,7 @@ def _build_seo_context(
         faq_keywords = (
             "Bilibili danmaku FAQ,danmaku download help,Bilibili danmaku tutorial,AI danmaku analysis FAQ,CSV danmaku download,TXT danmaku download"
             if is_english
-            else "B站弹幕FAQ,Bilibili弹幕下载问题,B站弹幕查询教程,AI弹幕分析FAQ,弹幕词云,CSV弹幕下载,TXT弹幕下载,小刘BOT danmuku,免费弹幕查询,免费弹幕下载,免费B站弹幕查询,免费B站弹幕下载,免费Bilibili弹幕查询,免费Bilibili弹幕下载"
+            else "B站弹幕FAQ,B站弹幕下载教程,B站弹幕查询教程,AI弹幕分析FAQ,弹幕词云,CSV弹幕下载,TXT弹幕下载"
         )
         faq_content = FAQ_CONTENT_EN if is_english else FAQ_CONTENT
         questions = [
@@ -1445,12 +1833,13 @@ def _build_seo_context(
 
     bvid = extract_bvid(initial_bvid or "")
     report_id = (initial_report_id or "").strip()
-    video_info = None
+    video_info = dict(video_info or {})
     report = report_preview
     if report_id:
         if report:
             bvid = report.get("bvid") or bvid
-            video_info = (report.get("snapshot") or {}).get("video_info") or None
+            snapshot_video_info = (report.get("snapshot") or {}).get("video_info") or {}
+            video_info = {**snapshot_video_info, **video_info}
     if bvid and (not video_info or not (video_info or {}).get("cover_url")):
         try:
             fresh_video_info = get_video_info(bvid)
@@ -1541,6 +1930,12 @@ def _build_seo_context(
                 pass
         page_data["about"] = video_object
 
+    # Ordinary result pages are thin, short-lived copies of public Bilibili data and
+    # brought no search entries; only owner-promoted showcase reports are indexable.
+    showcase = bool(bvid and video_title and report and report_id and default_report_store.is_persistent(report_id))
+    if showcase:
+        canonical_url = f"{site_base_url}/result?bvid={bvid}&report={report_id}"
+        page_data["url"] = canonical_url
     context.update(
         {
             "title": title,
@@ -1549,8 +1944,12 @@ def _build_seo_context(
             "canonical_url": canonical_url,
             "og_url": canonical_url,
             "image_url": share_image_url,
-            "alternates": _alternate_links(f"/result?bvid={bvid}") if bvid else _alternate_links("/result"),
-            "robots": "index,follow",
+            "alternates": (
+                _alternate_links(f"/result?bvid={bvid}&report={report_id}")
+                if showcase
+                else _alternate_links(f"/result?bvid={bvid}") if bvid else _alternate_links("/result")
+            ),
+            "robots": "index,follow" if showcase else "noindex,follow",
             "bvid": bvid or "",
             "video_title": video_title,
             "structured_data": page_data,
@@ -1568,11 +1967,41 @@ def download():
     bvid = extract_bvid(request.form.get("bvid", ""))
     if not bvid:
         return jsonify({"success": False, "message": "未找到有效的BV号，请检查输入"}), 400
+    if _is_crawler_request():
+        # Rendering crawlers used to trigger real upstream fetches from /result pages.
+        record_parse_outcome(request, bvid, site=_request_site(), success=False, error_kind="bot_blocked")
+        return jsonify({"success": False, "message": "自动化请求不提供弹幕解析"}), 403
 
+    started_at = time.perf_counter()
+    p1_context = analytics_p1.begin_parse(request, bvid)
     result = get_danmaku(bvid, site=_request_site(), host=_request_host())
+    elapsed_ms = (time.perf_counter() - started_at) * 1000
     if isinstance(result, tuple):
-        return jsonify({"success": False, "message": result[1]}), 502
+        analytics_p1.parse_outcome(p1_context, False, status=502)
+        failure = result[2] if len(result) > 2 else {}
+        record_parse_outcome(
+            request, bvid, site=_request_site(), success=False,
+            error_kind=failure.get("kind") or "danmaku_failed",
+            upstream_code=failure.get("upstream_code"), duration_ms=elapsed_ms,
+        )
+        import re as _log_re
+        from uuid import uuid4
 
+        request_id = uuid4().hex
+        detail = str(result[1]).replace("\r", " ").replace("\n", " ")
+        detail = _log_re.sub(r"https?://\S+", "<upstream-url>", detail)
+        detail = _log_re.sub(r"BV[0-9A-Za-z]{10}", "<bvid>", detail)
+        if _log_re.search(r"(?i)\b(token|password|secret|authorization|api[_-]?key|cookie)\s*[:=]", detail):
+            detail = "sensitive error detail omitted"
+        app.logger.warning("download_failed request_id=%s detail=%s", request_id, detail[:500])
+        return jsonify({"success": False, "message": result[1]}), 502, {"X-Request-ID": request_id}
+
+    analytics_p1.parse_outcome(p1_context, True, result["analysis_id"], metadata=result.get("video_info"))
+    coverage = (result["analysis"].get("highlights") or {}).get("coverage") or {}
+    record_parse_outcome(
+        request, bvid, site=_request_site(), success=True, cache_hit=bool(result.get("cache_hit")),
+        fetched_count=result["count"], total_count=coverage.get("total") or None, duration_ms=elapsed_ms,
+    )
     return jsonify(
         {
             "success": True,
@@ -1586,11 +2015,11 @@ def download():
             },
             "video_info": result["video_info"],
             "analysis": result["analysis"],
-            "danmaku_list": result["danmaku_list"],
             "meta": {
-                "schema_version": "1.1",
+                "schema_version": "1.2",
                 "bvid": bvid,
                 "analysis_id": result["analysis_id"],
+                "cache_hit": bool(result.get("cache_hit")),
             },
         }
     )
@@ -1628,7 +2057,7 @@ def analyze_content_route():
     except ValueError as exc:
         return jsonify({"success": False, "message": str(exc)}), 400
     except Exception as exc:
-        log_error(f"内容分析出错：{exc}")
+        log_error("内容分析出错，请稍后重试")
         return jsonify({"success": False, "message": "分析失败，请稍后再试"}), 500
 
 
@@ -1768,7 +2197,7 @@ def deep_analysis_route():
     except ValueError as exc:
         return jsonify({"success": False, "message": str(exc)}), 400
     except Exception as exc:
-        log_error(f"深度分析出错：{exc}")
+        log_error("深度分析出错，请稍后重试")
         return jsonify({"success": False, "message": "分析失败，请稍后再试"}), 500
 
 
@@ -1806,7 +2235,7 @@ def comment_analysis_route():
     except ValueError as exc:
         return jsonify({"success": False, "message": str(exc)}), 400
     except Exception as exc:
-        log_error(f"评论联合分析出错：{exc}")
+        log_error("评论联合分析出错，请稍后重试")
         return jsonify({"success": False, "message": "分析失败，请稍后再试"}), 500
 
 
@@ -1846,128 +2275,58 @@ def full_analysis_route():
     except ValueError as exc:
         return jsonify({"success": False, "message": str(exc)}), 400
     except Exception as exc:
-        log_error(f"全量综合分析出错：{exc}")
+        log_error("全量综合分析出错，请稍后重试")
         return jsonify({"success": False, "message": "分析失败，请稍后再试"}), 500
+
+
+def _prepare_custom_analysis(label, find_record, prepare_bundle):
+    try:
+        guard = _guard_post("analysis")
+        if guard:
+            return guard
+
+        data = request.get_json(silent=True) or {}
+        bvid, analysis_id = _resolve_bvid_and_analysis_id(data)
+        if not bvid:
+            return jsonify({"success": False, "message": "未提供有效BV号"}), 400
+        if not analysis_id:
+            record = find_record(bvid)
+            if record:
+                analysis_id = record.get("analysis_id")
+        bundle = prepare_bundle(
+            bvid,
+            analysis_id,
+            _parse_analysis_options(data),
+        )
+        return jsonify({"success": True, "data": bundle, "error": None, "meta": {"schema_version": "2.0"}})
+    except FileNotFoundError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    except Exception as exc:
+        log_error(f"自定义{label}分析材料准备失败：{exc}")
+        return jsonify({"success": False, "message": "分析材料准备失败，请稍后再试"}), 500
 
 
 @app.route("/api/v2/custom-analysis/content", methods=["POST"])
 def prepare_custom_content_analysis():
-    try:
-        guard = _guard_post("analysis")
-        if guard:
-            return guard
-
-        data = request.get_json(silent=True) or {}
-        bvid, analysis_id = _resolve_bvid_and_analysis_id(data)
-        if not bvid:
-            return jsonify({"success": False, "message": "未提供有效BV号"}), 400
-        if not analysis_id:
-            record = default_store.latest_record_for_bvid(bvid)
-            if record:
-                analysis_id = record.get("analysis_id")
-        bundle = _prepare_content_analysis_bundle(
-            bvid,
-            analysis_id,
-            _parse_analysis_options(data),
-        )
-        return jsonify({"success": True, "data": bundle, "error": None, "meta": {"schema_version": "2.0"}})
-    except FileNotFoundError as exc:
-        return jsonify({"success": False, "message": str(exc)}), 404
-    except ValueError as exc:
-        return jsonify({"success": False, "message": str(exc)}), 400
-    except Exception as exc:
-        log_error(f"自定义内容分析材料准备失败：{exc}")
-        return jsonify({"success": False, "message": "分析材料准备失败，请稍后再试"}), 500
+    return _prepare_custom_analysis("内容", default_store.latest_record_for_bvid, _prepare_content_analysis_bundle)
 
 
 @app.route("/api/v2/custom-analysis/deep", methods=["POST"])
 def prepare_custom_deep_analysis():
-    try:
-        guard = _guard_post("analysis")
-        if guard:
-            return guard
-
-        data = request.get_json(silent=True) or {}
-        bvid, analysis_id = _resolve_bvid_and_analysis_id(data)
-        if not bvid:
-            return jsonify({"success": False, "message": "未提供有效BV号"}), 400
-        if not analysis_id:
-            record = default_store.latest_record_for_bvid(bvid, require_subtitle=True)
-            if record:
-                analysis_id = record.get("analysis_id")
-        bundle = _prepare_deep_analysis_bundle(
-            bvid,
-            analysis_id,
-            _parse_analysis_options(data),
-        )
-        return jsonify({"success": True, "data": bundle, "error": None, "meta": {"schema_version": "2.0"}})
-    except FileNotFoundError as exc:
-        return jsonify({"success": False, "message": str(exc)}), 404
-    except ValueError as exc:
-        return jsonify({"success": False, "message": str(exc)}), 400
-    except Exception as exc:
-        log_error(f"自定义深度分析材料准备失败：{exc}")
-        return jsonify({"success": False, "message": "分析材料准备失败，请稍后再试"}), 500
+    return _prepare_custom_analysis("深度", lambda bv: default_store.latest_record_for_bvid(bv, require_subtitle=True),
+                                    _prepare_deep_analysis_bundle)
 
 
 @app.route("/api/v2/custom-analysis/comment", methods=["POST"])
 def prepare_custom_comment_analysis():
-    try:
-        guard = _guard_post("analysis")
-        if guard:
-            return guard
-
-        data = request.get_json(silent=True) or {}
-        bvid, analysis_id = _resolve_bvid_and_analysis_id(data)
-        if not bvid:
-            return jsonify({"success": False, "message": "未提供有效BV号"}), 400
-        if not analysis_id:
-            record = _latest_record_with_comment(bvid)
-            if record:
-                analysis_id = record.get("analysis_id")
-        bundle = _prepare_comment_analysis_bundle(
-            bvid,
-            analysis_id,
-            _parse_analysis_options(data),
-        )
-        return jsonify({"success": True, "data": bundle, "error": None, "meta": {"schema_version": "2.0"}})
-    except FileNotFoundError as exc:
-        return jsonify({"success": False, "message": str(exc)}), 404
-    except ValueError as exc:
-        return jsonify({"success": False, "message": str(exc)}), 400
-    except Exception as exc:
-        log_error(f"自定义评论联合分析材料准备失败：{exc}")
-        return jsonify({"success": False, "message": "分析材料准备失败，请稍后再试"}), 500
+    return _prepare_custom_analysis("评论联合", _latest_record_with_comment, _prepare_comment_analysis_bundle)
 
 
 @app.route("/api/v2/custom-analysis/full", methods=["POST"])
 def prepare_custom_full_analysis():
-    try:
-        guard = _guard_post("analysis")
-        if guard:
-            return guard
-
-        data = request.get_json(silent=True) or {}
-        bvid, analysis_id = _resolve_bvid_and_analysis_id(data)
-        if not bvid:
-            return jsonify({"success": False, "message": "未提供有效BV号"}), 400
-        if not analysis_id:
-            record = _latest_record_with_full_materials(bvid)
-            if record:
-                analysis_id = record.get("analysis_id")
-        bundle = _prepare_full_analysis_bundle(
-            bvid,
-            analysis_id,
-            _parse_analysis_options(data),
-        )
-        return jsonify({"success": True, "data": bundle, "error": None, "meta": {"schema_version": "2.0"}})
-    except FileNotFoundError as exc:
-        return jsonify({"success": False, "message": str(exc)}), 404
-    except ValueError as exc:
-        return jsonify({"success": False, "message": str(exc)}), 400
-    except Exception as exc:
-        log_error(f"自定义全量综合分析材料准备失败：{exc}")
-        return jsonify({"success": False, "message": "分析材料准备失败，请稍后再试"}), 500
+    return _prepare_custom_analysis("全量综合", _latest_record_with_full_materials, _prepare_full_analysis_bundle)
 
 
 @app.route("/api/v2/analyses/<analysis_id>")
@@ -2040,9 +2399,7 @@ def save_report():
             comment_analysis=data.get("comment_analysis"),
             full_analysis=data.get("full_analysis"),
         )
-        seo_submission = default_baidu_submitter.submit_bvid_once(bvid)
-        if seo_submission.get("status") == "failed":
-            app.logger.info("Baidu submit failed for %s: %s", bvid, seo_submission.get("error") or seo_submission.get("response"))
+        # Shared result pages are noindex, so they are no longer pushed to Baidu.
         return jsonify(
             {
                 "success": True,
@@ -2050,7 +2407,6 @@ def save_report():
                     **report,
                     "share_url": f"/result?bvid={bvid}&report={report['report_id']}",
                     "retention_days": default_report_store.public_config()["retention_days"],
-                    "seo_submission": seo_submission,
                 },
                 "error": None,
                 "meta": {"schema_version": "2.0"},
@@ -2125,21 +2481,128 @@ def run_cleanup():
     )
 
 
-@app.route("/api/v2/ops-dashboard")
+# The CDN in front gives up on slow origin replies, so a request waits this long at most for a build.
+OPS_DASHBOARD_WAIT_SECONDS = 8
+
+_ops_extras_cache: dict[tuple, Any] = {}
+_ops_background_lock = threading.Lock()
+
+
+def _ops_scope() -> tuple[dict[str, Any], str | None, bool]:
+    """The view a dashboard request asks for, as the builder takes it."""
+    exclude_current_ip = request.args.get("exclude_current_ip", "1").lower() not in {"0", "false", "no", "off"}
+    viewer_ip = _dashboard_filter_ip() if exclude_current_ip else None
+    scope = {
+        "days": request.args.get("days", 30),
+        "start_date": request.args.get("start"),
+        "end_date": request.args.get("end"),
+        "site_filter": request.args.get("site", "all"),
+        "viewer_ip": viewer_ip,
+    }
+    return scope, viewer_ip, exclude_current_ip
+
+
+def _ops_building_response():
+    """Nothing saved for this view yet: the page asks again until the builder has it."""
+    message = "服务器内存紧张，看板数据稍后自动生成" if ops_waiting_for_memory() else "看板数据正在生成"
+    response = jsonify({"success": False, "data": None, "error": {"code": "BUILDING", "message": message}})
+    response.headers["Cache-Control"] = "no-store"
+    return _noindex_response(response), 202
+
+
+def _ops_dashboard_extras(data: dict[str, Any]) -> Any:
+    """Extras follow the dashboard they extend, so compute them once per dashboard version."""
+    date_keys = [row["date"] for row in data.get("daily") or []]
+    if not date_keys:
+        return None
+    site = (data["meta"].get("filters") or {}).get("site") or "all"
+    viewer_ip = data["meta"]["viewer_exclusion"].get("ip")
+    excluded = {analytics_ip_hash(viewer_ip)} if viewer_ip else set()
+    key = (data["meta"].get("generated_at"), date_keys[0], date_keys[-1], site, tuple(sorted(excluded)))
+    with _ops_background_lock:
+        if key in _ops_extras_cache:
+            return _ops_extras_cache[key]
+    try:
+        extras = build_extras(date_keys, site, excluded, {row["date"]: int(row.get("pv") or 0) for row in data["daily"]})
+    except Exception:
+        app.logger.exception("ops dashboard extras failed")
+        return None
+    with _ops_background_lock:
+        _ops_extras_cache[key] = extras
+        while len(_ops_extras_cache) > 8:
+            _ops_extras_cache.pop(next(iter(_ops_extras_cache)))
+    return extras
+
+
+@app.route("/api/v2/dashboard-data")
 def ops_dashboard_data():
-    data = build_ops_dashboard(
-        request.args.get("days", 30),
-        request.args.get("start"),
-        request.args.get("end"),
-        request.args.get("exclude_ip"),
-        request.args.get("refresh") in {"1", "true", "yes"},
-        request.args.get("site", "all"),
-    )
-    response = jsonify({"success": True, "data": data, "error": None, "meta": {"schema_version": "2.0"}})
+    if not _ops_authorized():
+        return _noindex_response(jsonify({"success": False, "data": None, "error": {"code": "UNAUTHORIZED"}})), 401
+    scope, viewer_ip, exclude_current_ip = _ops_scope()
+    force_refresh = request.args.get("refresh") in {"1", "true", "yes"}
+    # Web workers never build. They serve what the builder process saved, expired or from an earlier
+    # day if need be, and ask it for the current view.
+    data, fresh = cached_ops_dashboard(**scope)
+    built_before = ops_dashboard_built_at(**scope)
+    if force_refresh and time.time() - built_before < ANALYTICS_FORCE_REFRESH_MIN_SECONDS:
+        force_refresh = False
+    rebuilding = force_refresh or not fresh
+    if rebuilding:
+        request_ops_build(scope, force_refresh)
+        if force_refresh or data is None:
+            deadline = time.monotonic() + OPS_DASHBOARD_WAIT_SECONDS
+            while time.monotonic() < deadline and ops_dashboard_built_at(**scope) <= built_before:
+                time.sleep(0.4)
+            if ops_dashboard_built_at(**scope) > built_before:
+                data, fresh = cached_ops_dashboard(**scope)
+                rebuilding = not fresh
+            elif data is None and ops_build_failed(scope):
+                return _noindex_response(jsonify({"success": False, "data": None, "error": {
+                    "code": "BUILD_FAILED", "message": "看板数据生成失败，请稍后重试",
+                }})), 500
+    if data is None:
+        return _ops_building_response()
+    data = {**data, "meta": {**data["meta"], "refreshing": rebuilding, "viewer_exclusion": {
+        **data["meta"]["viewer_exclusion"], "requested": exclude_current_ip,
+    }}}
+    data["extras"] = _ops_dashboard_extras(data)
+    response = jsonify({"success": True, "data": data, "error": None, "meta": {"schema_version": "2.1"}})
+    response.headers["Cache-Control"] = "no-store"
     return _noindex_response(response)
 
 
-@app.route("/api/v2/ops-events", methods=["POST"])
+@app.route("/api/v2/dashboard-journeys")
+def ops_journeys_data():
+    if not _ops_authorized():
+        return _noindex_response(jsonify({"success": False, "data": None, "error": {"code": "UNAUTHORIZED"}})), 401
+    scope, viewer_ip, _ = _ops_scope()
+    site = scope["site_filter"] if scope["site_filter"] in {"cn", "en"} else "all"
+    date_keys = analytics_date_keys(scope["start_date"], scope["end_date"], scope["days"])
+    excluded = {analytics_ip_hash(viewer_ip)} if viewer_ip else set()
+    data, fresh = cached_journeys(date_keys, site, excluded, kind=request.args.get("kind", "all"))
+    if not fresh:
+        # Paths are built together with the dashboard of the same view.
+        request_ops_build(scope)
+    if data is None:
+        return _ops_building_response()
+    response = jsonify({"success": True, "data": {**data, "range": [date_keys[0], date_keys[-1]]}, "error": None})
+    response.headers["Cache-Control"] = "no-store"
+    return _noindex_response(response)
+
+
+@app.route("/api/v2/dashboard-journeys/<site>/<visit_id>")
+def ops_visit_timeline(site, visit_id):
+    if not _ops_authorized():
+        return _noindex_response(jsonify({"success": False, "data": None, "error": {"code": "UNAUTHORIZED"}})), 401
+    data = visit_timeline(site, visit_id)
+    if data is None:
+        return _noindex_response(jsonify({"success": False, "data": None, "error": {"code": "NOT_FOUND"}})), 404
+    response = jsonify({"success": True, "data": data, "error": None})
+    response.headers["Cache-Control"] = "no-store"
+    return _noindex_response(response)
+
+
+@app.route("/api/v2/dashboard-events", methods=["POST"])
 def ops_event():
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
@@ -2156,7 +2619,15 @@ def ops_event():
 
 @app.route("/health")
 def health():
-    return jsonify({"success": True, "status": "ok"})
+    checks = {
+        "database": _database_health_ok(),
+        "worker": _worker_health_ok(),
+        "storage": _storage_health_ok(),
+        **_memory_health(),
+    }
+    service_available = checks["database"] and checks["storage"]
+    status = "ok" if all(checks.values()) else ("degraded" if service_available else "unavailable")
+    return jsonify({"success": service_available, "status": status, "checks": checks}), 200 if service_available else 503
 
 
 def _public_job(job: dict) -> dict:
@@ -2187,13 +2658,13 @@ def request_entity_too_large(error):
 def handle_error(error):
     if isinstance(error, HTTPException):
         return error
-    log_error(f"应用错误: {error}")
+    log_error("应用错误，请稍后重试")
     return jsonify({"success": False, "message": "服务器错误，请稍后再试"}), 500
 
 
 @app.errorhandler(404)
 def not_found_error(error):
-    app.logger.error("Page not found: %s", request.url)
+    app.logger.debug("Page not found: %s", request.path)
     return render_template("404.html"), 404
 
 

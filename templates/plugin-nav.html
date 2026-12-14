@@ -1,0 +1,7 @@
+<details class="plugin-nav">
+    <summary>{{ 'Plugins' if current_lang == 'en' else '插件' }}</summary>
+    <div class="plugin-nav-menu">
+        <a href="{{ url_for('plugin_detail_page', plugin_kind='subtitle') }}" data-ops-event="nav_plugin_click"{% if plugin_kind|default('') == 'subtitle' %} aria-current="page"{% endif %}>{{ 'Lite Subtitle Assistant' if current_lang == 'en' else '轻量字幕助手' }}</a>
+        <a href="{{ url_for('plugin_detail_page', plugin_kind='comments') }}" data-ops-event="nav_plugin_click"{% if plugin_kind|default('') == 'comments' %} aria-current="page"{% endif %}>{{ 'Comment Export Assistant' if current_lang == 'en' else '评论导出助手' }}</a>
+    </div>
+</details>

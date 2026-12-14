@@ -12,7 +12,11 @@
   }
 
   function nextFrame() {
-    return new Promise(resolve => requestAnimationFrame(() => resolve()));
+    // Background tabs pause requestAnimationFrame; the timer keeps card generation from stalling there.
+    return new Promise(resolve => {
+      requestAnimationFrame(() => resolve());
+      window.setTimeout(resolve, 50);
+    });
   }
 
   async function createQrCanvas(text, size) {

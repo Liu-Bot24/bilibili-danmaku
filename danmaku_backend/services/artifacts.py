@@ -35,6 +35,7 @@ SUPPORTED_SUBTITLE_EXTENSIONS = {".txt", ".md", ".srt"}
 SRT_TIMESTAMP_RE = re.compile(
     r"^\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}"
 )
+SRT_START_RE = re.compile(r"^\s*(\d{1,2}):(\d{2}):(\d{2})")
 
 
 @dataclass(frozen=True)
@@ -494,6 +495,20 @@ class ArtifactStore:
                 continue
             deleted_records += 1
             delete_ids.append(str(record["analysis_id"]))
+            for key, resolver in (
+                ("csv_filename", self.danmaku_csv_path),
+                ("txt_filename", self.danmaku_txt_path),
+            ):
+                name = record.get(key)
+                if not name:
+                    continue
+                try:
+                    path = resolver(str(name))
+                    if path.exists():
+                        path.unlink()
+                        deleted_files += 1
+                except Exception:
+                    continue
             for key, folder in (
                 ("subtitle_filename", self.subtitle_dir),
             ):
@@ -517,7 +532,9 @@ class ArtifactStore:
         if delete_ids:
             with connect_state_db(self.db_path) as conn:
                 conn.executemany("DELETE FROM artifact_records WHERE analysis_id = ?", [(item,) for item in delete_ids])
-        deleted_files += self._cleanup_orphan_files(records, cutoff)
+        deleted_id_set = set(delete_ids)
+        retained_records = {key: value for key, value in records.items() if key not in deleted_id_set}
+        deleted_files += self._cleanup_orphan_files(retained_records, cutoff)
         return {"deleted_files": deleted_files, "deleted_records": deleted_records}
 
     @staticmethod
@@ -608,6 +625,17 @@ class ArtifactStore:
     def _cleanup_orphan_files(self, records: dict[str, dict[str, Any]], cutoff: datetime) -> int:
         referenced: set[Path] = set()
         for record in records.values():
+            for key, resolver in (
+                ("csv_filename", self.danmaku_csv_path),
+                ("txt_filename", self.danmaku_txt_path),
+            ):
+                name = record.get(key)
+                if not name:
+                    continue
+                try:
+                    referenced.add(resolver(str(name)).resolve())
+                except Exception:
+                    continue
             for key, folder in (
                 ("subtitle_filename", self.subtitle_dir),
             ):
@@ -626,8 +654,11 @@ class ArtifactStore:
                 continue
 
         deleted = 0
-        # Keep user-visible danmaku exports in DOWNLOAD_DIR for manual lookup/download.
         patterns = (
+            (self.download_dir, "danmaku_*.csv"),
+            (self.download_dir, "danmaku_*.txt"),
+            (self.csv_dir, "danmaku_*.csv"),
+            (self.txt_dir, "danmaku_*.txt"),
             (self.subtitle_dir, "subtitle_*.txt"),
             (self.comment_dir, "comment_*.json"),
             (self.download_dir, ".tmp-*"),
@@ -831,8 +862,13 @@ class ArtifactStore:
                 continue
 
             timestamp_index = next((index for index, line in enumerate(lines) if SRT_TIMESTAMP_RE.match(line)), -1)
+            prefix = ""
             if timestamp_index >= 0:
                 payload_lines = lines[timestamp_index + 1 :]
+                # Keep the cue start like the plugin's TXT export: "[mm:ss] text".
+                hours, minutes, seconds = SRT_START_RE.match(lines[timestamp_index]).groups()
+                total_minutes = int(hours) * 60 + int(minutes)
+                prefix = f"[{total_minutes:02d}:{int(seconds):02d}] "
             else:
                 payload_lines = [
                     line
@@ -843,7 +879,7 @@ class ArtifactStore:
             cleaned_lines = [cls._clean_srt_text_line(line) for line in payload_lines]
             cleaned_lines = [line for line in cleaned_lines if line]
             if cleaned_lines:
-                cues.append(" ".join(cleaned_lines))
+                cues.append(prefix + " ".join(cleaned_lines))
 
         if cues:
             return "\n".join(cues).strip() + "\n"

@@ -22,6 +22,7 @@ DEFAULT_ANALYSIS_CONFIG: dict[str, int] = {
     "max_concurrent_jobs": 3,
     "content_max_concurrent_jobs": 2,
     "deep_max_concurrent_jobs": 1,
+    "full_max_concurrent_jobs": 1,
     "running_job_timeout_seconds": 900,
 }
 # Copy this file to config.py after deployment.
@@ -80,15 +81,25 @@ def _load_secret_file() -> dict[str, str]:
     return {str(key): str(value) for key, value in data.items() if value}
 
 
+_MODEL_CONFIG_CACHE: dict[str, Any] = {"stamp": None, "data": {}}
+
+
 def _load_model_config_file() -> dict[str, Any]:
-    if not MODEL_CONFIG_FILE.exists():
+    # Read on every page render and job; reparse only when the file changes.
+    try:
+        stat = MODEL_CONFIG_FILE.stat()
+    except FileNotFoundError:
         return {}
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    if _MODEL_CONFIG_CACHE["stamp"] == stamp:
+        return _MODEL_CONFIG_CACHE["data"]
     try:
         data = json.loads(MODEL_CONFIG_FILE.read_text(encoding="utf-8"))
     except Exception as exc:
         raise RuntimeError(f"Invalid AI model config file: {MODEL_CONFIG_FILE}") from exc
     if not isinstance(data, dict):
         raise RuntimeError(f"AI model config file must be a JSON object: {MODEL_CONFIG_FILE}")
+    _MODEL_CONFIG_CACHE.update(stamp=stamp, data=data)
     return data
 
 
@@ -205,6 +216,23 @@ def get_ai_config(provider: str | None = None) -> dict[str, Any]:
     return config
 
 
+def get_prompt_char_budget(default: int = 100000) -> int:
+    """Smallest max_prompt_chars along the usable fallback chain, so a fallback can still run."""
+    budgets = []
+    for provider_name in get_fallback_order():
+        try:
+            config = get_ai_config(provider_name)
+        except RuntimeError:
+            continue
+        try:
+            value = int(config.get("max_prompt_chars") or 0)
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            budgets.append(value)
+    return min(budgets) if budgets else default
+
+
 def maybe_ai_config(provider: str | None = None) -> dict[str, Any]:
     try:
         return get_ai_config(provider)
@@ -220,6 +248,10 @@ AI_CONFIG = maybe_ai_config()
 DEFAULT_HEADERS = {"Content-Type": "application/json"}
 if AI_CONFIG.get("key"):
     DEFAULT_HEADERS["Authorization"] = f"Bearer {AI_CONFIG['key']}"
+
+
+def get_secret_value(name: str) -> str:
+    return _load_secret_file().get(name, "")
 
 
 def get_app_access_token() -> str:

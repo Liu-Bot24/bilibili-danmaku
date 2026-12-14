@@ -46,6 +46,21 @@ def configure_logging() -> logging.Logger:
     return logger
 
 
+def analysis_kind_limits(analysis_config: dict[str, Any]) -> dict[str, int]:
+    max_concurrent = max(1, int(analysis_config["max_concurrent_jobs"]))
+
+    def bounded(name: str, default: int) -> int:
+        return max(1, min(max_concurrent, int(analysis_config.get(name, default))))
+
+    deep_limit = bounded("deep_max_concurrent_jobs", 1)
+    return {
+        "content_analysis": bounded("content_max_concurrent_jobs", max_concurrent),
+        "deep_analysis": deep_limit,
+        "comment_analysis": deep_limit,
+        "full_analysis": bounded("full_max_concurrent_jobs", 1),
+    }
+
+
 def _process_context() -> multiprocessing.context.BaseContext:
     try:
         return multiprocessing.get_context("fork")
@@ -153,20 +168,8 @@ def run_worker_loop(poll_interval: float = 1.0, once: bool = False) -> int:
         active_workers = prune_finished(active_workers)
         analysis_config = get_analysis_config()
         max_concurrent = max(1, int(analysis_config["max_concurrent_jobs"]))
-        content_max_concurrent = max(
-            1,
-            min(max_concurrent, int(analysis_config.get("content_max_concurrent_jobs", max_concurrent))),
-        )
-        deep_max_concurrent = max(
-            1,
-            min(max_concurrent, int(analysis_config.get("deep_max_concurrent_jobs", 1))),
-        )
         lease_seconds = max(60, int(analysis_config["running_job_timeout_seconds"]))
-        kind_limits = {
-            "content_analysis": content_max_concurrent,
-            "deep_analysis": deep_max_concurrent,
-            "comment_analysis": deep_max_concurrent,
-        }
+        kind_limits = analysis_kind_limits(analysis_config)
 
         try:
             orphaned = default_job_store.recover_orphaned_running(socket.gethostname())

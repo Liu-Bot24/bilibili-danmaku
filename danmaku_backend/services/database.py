@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import pwd
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -100,6 +101,20 @@ CREATE INDEX IF NOT EXISTS idx_analytics_events_date_category
 CREATE INDEX IF NOT EXISTS idx_analytics_events_status_date
     ON analytics_events (status, date);
 
+CREATE TABLE IF NOT EXISTS ops_visits (
+    site TEXT NOT NULL,
+    visit_id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    date TEXT NOT NULL,
+    source_domain TEXT NOT NULL,
+    entry_path TEXT NOT NULL,
+    source_content TEXT,
+    source_position TEXT,
+    ip_hash TEXT NOT NULL,
+    PRIMARY KEY (site, visit_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ops_visits_date ON ops_visits(date);
+
 CREATE TABLE IF NOT EXISTS llm_usage_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL,
@@ -124,11 +139,53 @@ CREATE INDEX IF NOT EXISTS idx_llm_usage_events_date
 
 CREATE INDEX IF NOT EXISTS idx_llm_usage_events_job_id
     ON llm_usage_events (job_id);
+
+CREATE TABLE IF NOT EXISTS video_metadata_cache (
+    bvid TEXT PRIMARY KEY,
+    data_json TEXT NOT NULL,
+    fetched_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS parse_outcomes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    date TEXT NOT NULL,
+    site TEXT,
+    bvid TEXT,
+    success INTEGER NOT NULL,
+    cache_hit INTEGER,
+    fetched_count INTEGER,
+    total_count INTEGER,
+    error_kind TEXT,
+    upstream_code INTEGER,
+    duration_ms REAL,
+    is_bot INTEGER NOT NULL DEFAULT 0,
+    ip_hash TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_parse_outcomes_date
+    ON parse_outcomes (date);
 """
 
 
+_READY_DB_PATHS: set[str] = set()
+_READY_DB_LOCK = threading.Lock()
+
+
 def ensure_state_db(db_path: Path = STATE_DB_PATH) -> None:
+    # Schema setup writes and commits; once per process and database file is enough.
     path = Path(db_path)
+    key = str(path.resolve())
+    if key in _READY_DB_PATHS and path.exists():
+        return
+    with _READY_DB_LOCK:
+        if key in _READY_DB_PATHS and path.exists():
+            return
+        _ensure_state_db(path)
+        _READY_DB_PATHS.add(key)
+
+
+def _ensure_state_db(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o755)
     with connect_state_db(path) as conn:
@@ -136,9 +193,10 @@ def ensure_state_db(db_path: Path = STATE_DB_PATH) -> None:
         _ensure_artifact_columns(conn)
         _ensure_job_columns(conn)
         _ensure_analytics_event_columns(conn)
+        _ensure_ops_visit_columns(conn)
         conn.execute(
             "INSERT OR REPLACE INTO state_meta(key, value) VALUES (?, ?)",
-            ("schema_version", "2"),
+            ("schema_version", "3"),
         )
         _ensure_llm_usage_columns(conn)
     _harden_state_files(path)
@@ -213,6 +271,7 @@ def _ensure_job_columns(conn: sqlite3.Connection) -> None:
 def _ensure_analytics_event_columns(conn: sqlite3.Connection) -> None:
     existing = {row["name"] for row in conn.execute("PRAGMA table_info(analytics_events)").fetchall()}
     columns = {
+        "visit_id": "TEXT",
         "site": "TEXT",
         "host": "TEXT",
     }
@@ -225,6 +284,13 @@ def _ensure_analytics_event_columns(conn: sqlite3.Connection) -> None:
             ON analytics_events (site, date, category)
         """
     )
+
+
+def _ensure_ops_visit_columns(conn: sqlite3.Connection) -> None:
+    # first_seen_days: days since this browser's first recorded visit (NULL before tracking began).
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(ops_visits)").fetchall()}
+    if "first_seen_days" not in existing:
+        conn.execute("ALTER TABLE ops_visits ADD COLUMN first_seen_days INTEGER")
 
 
 def _ensure_llm_usage_columns(conn: sqlite3.Connection) -> None:

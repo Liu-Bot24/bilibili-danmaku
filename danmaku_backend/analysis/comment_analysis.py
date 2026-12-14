@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-import json
 from typing import Any
 
+from config import get_prompt_char_budget
 from danmaku_backend.analysis.ai_analyzer import AIAnalyzer
 from danmaku_backend.analysis.llm_client import LLMClient
+from danmaku_backend.analysis.prompt_material import compact_comments, fit_lines, split_budget
+from danmaku_backend.analysis.signals import duration_seconds, prompt_digest
 from logger import log_api, log_info, log_success
 
 
@@ -68,32 +70,14 @@ class CommentJointAnalysis:
         }
 
     @staticmethod
-    def compact_comment_export(export_data: dict[str, Any]) -> str:
-        compact_payload = {
-            "schemaVersion": export_data.get("schemaVersion"),
-            "format": export_data.get("format"),
-            "video": export_data.get("video") if isinstance(export_data.get("video"), dict) else {},
-            "summary": export_data.get("summary") if isinstance(export_data.get("summary"), dict) else {},
-            "captureContext": (
-                export_data.get("captureContext")
-                if isinstance(export_data.get("captureContext"), dict)
-                else {}
-            ),
-            "exportGuide": (
-                export_data.get("exportGuide") if isinstance(export_data.get("exportGuide"), dict) else {}
-            ),
-            "threads": export_data.get("threads") if isinstance(export_data.get("threads"), list) else [],
-        }
-        return json.dumps(compact_payload, ensure_ascii=False, separators=(",", ":"))
-
-    @staticmethod
     def build_comment_prompt(
         video_info: dict[str, Any],
         danmaku_samples: str,
         peak_danmaku: list[str],
-        comment_export: dict[str, Any],
+        comment_text: str,
+        digest: str = "",
     ) -> str:
-        comment_payload = CommentJointAnalysis.compact_comment_export(comment_export)
+        peaks = "\n".join(peak_danmaku) or "（无明显高峰）"
         return f"""分析一个B站视频的弹幕与评论数据，生成「评论联合分析」报告。
 
 分析目标：
@@ -105,8 +89,10 @@ class CommentJointAnalysis:
 1. 字段值正文不要重复字段标题，不要写成「综合洞察：……」「弹幕反应：……」「评论反馈：……」「分歧与风险：……」。
 2. 分歧必须是同一议题下的实质对照，不能只写「弹幕更情绪化、评论更理性」这种泛泛判断。
 3. 风险点必须来自弹幕和评论差异本身，必须说明依据和影响；不要把普通建议、泛泛争议或无根据猜测写成风险。
+4. 引用弹幕标注时间（mm:ss），引用评论标注点赞数；高赞评论代表更多人的认同，权重高于低赞评论。
+5. 评论区的玩梗、反讽要按语境理解；UP主本人的回复单独看待，不当成观众反馈。
 
-请以JSON格式返回：
+请只返回一个JSON对象：
 {{
   "overall_insight": "弹幕和评论共同揭示的核心用户反馈，以及它为什么值得关注",
   "danmaku_reaction": "观看过程中的即时情绪、集中片段和典型反馈",
@@ -132,23 +118,19 @@ class CommentJointAnalysis:
 }}
 
 视频信息：
-标题：{video_info['title']}
-UP主：{video_info['author']}
-发布时间：{video_info['publish_time']}
-分区：{video_info['type']}
-时长：{video_info['duration']}
-标签：{', '.join(video_info['tags'])}
-播放量：{video_info.get('view_count', 0)}
-弹幕量：{video_info.get('danmaku_count', 0)}
+{AIAnalyzer.video_header(video_info)}
 
-弹幕样本(按时间顺序)：
+弹幕数据摘要（程序统计，可直接引用）：
+{digest or '（无）'}
+
+高峰片段弹幕：
+{peaks}
+
+弹幕样本（按时间顺序，[mm:ss] 为视频内时间）：
 {danmaku_samples}
 
-高峰期弹幕样本：
-{' | '.join(peak_danmaku)}
-
-评论导出JSON：
-{comment_payload}"""
+评论区（插件导出，已去除账号信息）：
+{comment_text}"""
 
     @staticmethod
     def prepare_comment_request(
@@ -159,9 +141,9 @@ UP主：{video_info['author']}
         analysis_options: dict[str, Any] | None = None,
         *,
         with_logs: bool = True,
+        char_budget: int | None = None,
     ) -> dict[str, Any]:
-        minutes, seconds = map(int, video_info["duration"].split(":"))
-        video_duration = minutes * 60 + seconds
+        video_duration = duration_seconds(video_info, danmaku_list)
         normalized_options = AIAnalyzer.normalize_sample_options(
             analysis_options,
             max_samples_key="content_max_samples",
@@ -174,13 +156,15 @@ UP主：{video_info['author']}
             analysis_options=normalized_options,
             with_logs=with_logs,
         )
+        budget = split_budget(char_budget, {"danmaku": 0.45, "comments": 0.55})
         prompt = CommentJointAnalysis.build_comment_prompt(
             video_info,
-            danmaku_samples,
+            fit_lines(danmaku_samples, budget["danmaku"], "弹幕样本"),
             peak_danmaku,
-            comment_export,
+            compact_comments(comment_export, budget["comments"]),
+            prompt_digest(danmaku_list, video_info),
         )
-        sample_count = len([line for line in danmaku_samples.splitlines() if line.strip()])
+        sample_count = len([line for line in danmaku_samples.splitlines() if line.startswith("[")])
         return {
             "prompt": prompt,
             "sample_mode": normalized_options["sample_mode"],
@@ -210,6 +194,7 @@ UP主：{video_info['author']}
             comment_export,
             analysis_options=analysis_options,
             with_logs=True,
+            char_budget=get_prompt_char_budget(),
         )
         log_info("阶段 3/4：合并弹幕样本和评论数据")
         log_success("评论联合分析材料已整理完成")

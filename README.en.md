@@ -18,10 +18,13 @@ It works well as a danmaku download tool, a video review workflow, a lightweight
 - Show danmaku density, word cloud, send-date distribution, and send-hour distribution
 - Generate AI danmaku content analysis
 - Upload subtitles and generate deeper video analysis
+- Upload comments for a joint comment analysis, or combine danmaku, subtitles, and comments in a full analysis
 - Save analysis results as shareable report pages
 - Generate share links, QR codes, and report cards
 - Let users configure their own OpenAI-compatible API in the browser
-- Provide an ops dashboard for visits, downloads, analysis jobs, and shared reports
+- Provide an ops dashboard (`/dashboard`, passcode login) for visits, downloads, analysis jobs, shared reports, and visit journeys
+- Provide a browser extension page (`/plugin`) for the subtitle helper and the comment capture helper
+- Use a dark theme by default; set `BILI_DANMAKU_THEME=original` to switch back to the original look
 
 ## Quick Start
 
@@ -49,7 +52,8 @@ Common configuration areas:
 | Project root | Backend code, static assets, and templates | Use a stable server directory |
 | Log paths | App, access, and worker logs | Store them in your server log directory |
 | State database | Jobs, analytics, and rate-limit state | Use a writable SQLite path |
-| Private secrets file | Operator token, model API keys, and search submission token | Keep it in a private server directory |
+| Private secrets file | Operator token, dashboard passcode hash, model API keys, and search submission token | Keep it in a private server directory |
+| Dashboard access | `BILI_DANMAKU_OPS_PASSCODE_HASH` sets the login passcode; `BILI_DANMAKU_OPS_ALLOW_IPS` lists addresses that skip it | See `.env.example` for how to generate the hash |
 | Model config file | Built-in models, fallback order, timeouts, and sampling limits | Keep it in a private server directory |
 | Model endpoint | OpenAI-compatible Chat Completions endpoint, model name, and token limits | Choose a stable model that returns JSON reliably |
 

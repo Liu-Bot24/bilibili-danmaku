@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+import gzip
 import hashlib
 import ipaddress
 import json
@@ -17,18 +18,18 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import requests
+from danmaku_backend.services.ops_perf import iter_cached_log, schedule_regions
 
 from danmaku_backend.services.bilibili import BILIBILI_HEADERS, BV_RE
 from danmaku_backend.services.database import connect_state_db, ensure_state_db
+from danmaku_backend.services.ops_insights import build_insights, record_visit, linked_visit
 from danmaku_backend.settings import (
     ACCESS_LOG_FILE,
-    DOWNLOAD_DIR,
-    LOG_FILE,
+    EN_ACCESS_LOG_FILE,
     OPS_DASHBOARD_CACHE_FILE,
     REPORT_ARCHIVE_DIR,
     REPORT_DIR,
     STATE_DB_PATH,
-    SUBTITLE_DIR,
 )
 
 
@@ -38,7 +39,6 @@ ACCESS_LOG_RE = re.compile(
     r"(?P<status>\d{3}) (?P<size>\S+) "
     r'"(?P<referer>[^"]*)" "(?P<ua>[^"]*)"'
 )
-APP_LOG_RE = re.compile(r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+\s+(?P<level>\w+):\s+(?P<message>.*)$")
 BOT_RE = re.compile(
     r"bot|spider|crawl|slurp|bytespider|bingpreview|curl|wget|python-requests|httpclient|headless|go-http-client",
     re.IGNORECASE,
@@ -130,12 +130,25 @@ BOT_SOURCE_RULES = (
     ("工具/脚本", "HTTP Client", ("httpclient", "okhttp", "postman", "node-fetch")),
     ("其他 Bot", "其他 Bot", GENERIC_BOT_TOKENS),
 )
-INTERNAL_HOSTS = {"danmu.liu-qi.cn", "dm.liu-qi.cn"}
+SITE_LABELS = {"cn": "中文站", "en": "英文站"}
+SITE_HOSTS = {
+    "danmu.liu-qi.cn": "cn",
+    "dm.liu-qi.cn": "cn",
+    "en.danmu.liu-qi.cn": "en",
+}
+INTERNAL_HOSTS = set(SITE_HOSTS)
 ANALYTICS_CACHE_SECONDS = 900
-OPS_DASHBOARD_CACHE_SCHEMA = "ops-v13-bvid-scenarios"
+# An expired dashboard up to this age is still shown immediately while a fresh one builds in the background;
+# a rolling window (30 days etc.) may also show its newest earlier copy, so the first view of a day never waits.
+ANALYTICS_STALE_SECONDS = 14 * 24 * 60 * 60
+SHIFTED_FALLBACK_MIN_DAYS = 7
+PREVIOUS_PERIOD_CACHE_SECONDS = 6 * 60 * 60
+ANALYTICS_FORCE_REFRESH_MIN_SECONDS = 60
+OPS_DASHBOARD_CACHE_SCHEMA = "ops-v24-fast-cached-parse"
 VIDEO_META_FETCH_LIMIT = 6
 MAX_ACCESS_LOG_BYTES = 80 * 1024 * 1024
 OPS_VIDEO_META_CACHE_FILE = OPS_DASHBOARD_CACHE_FILE.with_name("ops_video_meta.json")
+OPS_PREVIOUS_PERIOD_CACHE_FILE = OPS_DASHBOARD_CACHE_FILE.with_name("ops_previous_period_cache.json")
 OPS_IP_REGION_CACHE_FILE = OPS_DASHBOARD_CACHE_FILE.with_name("ops_ip_region_cache.json")
 ACCESS_LOG_MONTHS = {
     "Jan": "01",
@@ -163,10 +176,15 @@ FEATURE_LABELS = {
     "download_file": "文件下载",
     "plugin_download": "插件包下载",
     "subtitle_upload": "字幕上传",
+    "comment_upload": "评论上传",
     "content_analysis": "弹幕内容分析",
     "deep_analysis": "字幕深度分析",
+    "comment_analysis": "评论联合分析",
+    "full_analysis": "全量综合分析",
     "custom_content": "自主内容分析",
     "custom_deep": "自主深度分析",
+    "custom_comment": "自主评论联合分析",
+    "custom_full": "自主全量综合分析",
     "report_save": "分享报告保存",
     "report_view": "分享报告读取",
     "job_poll": "AI任务状态接口",
@@ -186,36 +204,69 @@ CLICK_EVENT_LABELS = {
     "plugin_store_click": "Chrome 商店安装",
     "plugin_github_click": "插件 GitHub 链接",
     "plugin_download_click": "下载插件包",
-    "custom_api_key_click": "获取 API Key",
-    "custom_api_test_click": "自主模型测试",
-    "custom_api_save_click": "自主模型保存",
-    "custom_api_clear_click": "自主模型清空",
+    "comment_plugin_store_click": "评论助手 Chrome 商店安装",
+    "comment_plugin_github_click": "评论助手 GitHub 链接",
+    "comment_plugin_download_click": "评论助手插件包下载",
+    "nav_plugin_click": "导航：插件",
+    "nav_faq_click": "导航：FAQ",
+    "nav_blog_click": "导航：博客",
+    "custom_api_key_click": "自主模型配置",
+    "custom_api_test_click": "自主模型配置",
+    "custom_api_save_click": "自主模型配置",
+    "custom_api_clear_click": "自主模型配置",
     "builtin_content_analysis_click": "内置内容分析",
     "builtin_deep_analysis_click": "内置深度分析",
+    "builtin_comment_analysis_click": "内置评论联合分析",
+    "builtin_full_analysis_click": "内置全量综合分析",
     "custom_content_analysis_click": "自主内容分析",
     "custom_deep_analysis_click": "自主深度分析",
-    "subtitle_upload_button_click": "上传字幕按钮",
-    "subtitle_file_selected": "选择字幕文件",
-    "share_report_click": "分享报告按钮",
-    "share_copy_link_click": "复制分享链接",
-    "share_card_download_click": "下载分享卡片",
+    "custom_comment_analysis_click": "自主评论联合分析",
+    "custom_full_analysis_click": "自主全量综合分析",
+    "subtitle_upload_button_click": "字幕上传",
+    "subtitle_file_selected": "字幕上传",
+    "comment_upload_button_click": "评论上传",
+    "comment_file_selected": "评论上传",
+    "share_report_click": "分享功能",
+    "share_copy_link_click": "分享功能",
+    "share_card_download_click": "分享功能",
 }
+
+# What the visitor actually saw: errors on screen and BYOK analysis outcomes (the
+# server never sees custom-API calls). Stored as ui_* so they are not counted as clicks.
+UI_EVENT_LABELS = {
+    "error_parse_shown": "解析失败提示",
+    "error_analysis_shown": "AI 分析失败提示",
+    "error_upload_shown": "上传失败提示",
+    "error_share_shown": "分享失败提示",
+    "custom_analysis_succeeded": "自主模型分析成功",
+    "custom_analysis_failed": "自主模型分析失败",
+}
+_UI_REASON_RE = re.compile(r"[a-z0-9_]{1,40}")
 
 AI_MODE_LABELS = {
     "content_analysis": ("内置 AI", "内置内容分析", "builtin_ai_calls"),
     "deep_analysis": ("内置 AI", "内置深度分析", "builtin_ai_calls"),
+    "comment_analysis": ("内置 AI", "内置评论联合分析", "builtin_ai_calls"),
+    "full_analysis": ("内置 AI", "内置全量综合分析", "builtin_ai_calls"),
     "custom_content": ("自主模型", "自主内容分析", "custom_ai_calls"),
     "custom_deep": ("自主模型", "自主深度分析", "custom_ai_calls"),
+    "custom_comment": ("自主模型", "自主评论联合分析", "custom_ai_calls"),
+    "custom_full": ("自主模型", "自主全量综合分析", "custom_ai_calls"),
 }
 OPERATING_FEATURE_CATEGORIES = {
     "download_generate",
     "download_csv",
     "download_txt",
     "subtitle_upload",
+    "comment_upload",
     "content_analysis",
     "deep_analysis",
+    "comment_analysis",
+    "full_analysis",
     "custom_content",
     "custom_deep",
+    "custom_comment",
+    "custom_full",
     "report_save",
     "report_view",
 }
@@ -223,28 +274,52 @@ FEATURE_TREND_PRIORITY = [
     "弹幕解析",
     "CSV下载",
     "TXT下载",
+    "字幕上传",
+    "评论上传",
     "内置内容分析",
     "自主内容分析",
     "内置深度分析",
     "自主深度分析",
+    "内置评论联合分析",
+    "自主评论联合分析",
+    "内置全量综合分析",
+    "自主全量综合分析",
     "分享报告保存",
     "分享报告读取",
-    "字幕上传",
 ]
 CLICK_TREND_PRIORITY = [
     "解析弹幕按钮",
     "下载 CSV",
     "下载 TXT",
+    "字幕上传",
+    "评论上传",
     "内置内容分析",
     "自主内容分析",
     "内置深度分析",
     "自主深度分析",
-    "分享报告按钮",
+    "内置评论联合分析",
+    "自主评论联合分析",
+    "内置全量综合分析",
+    "自主全量综合分析",
+    "分享功能",
     "Chrome 商店安装",
     "插件 GitHub 链接",
-    "获取 API Key",
+    "下载插件包",
+    "导航：插件",
+    "导航：FAQ",
+    "导航：博客",
+    "自主模型配置",
 ]
-AI_ANALYSIS_PRIORITY = ["内置内容分析", "自主内容分析", "内置深度分析", "自主深度分析"]
+AI_ANALYSIS_PRIORITY = [
+    "内置内容分析",
+    "自主内容分析",
+    "内置深度分析",
+    "自主深度分析",
+    "内置评论联合分析",
+    "自主评论联合分析",
+    "内置全量综合分析",
+    "自主全量综合分析",
+]
 IP_REGION_LABEL_BLACKLIST = {"未知地区", "待归类地区", "其他地区"}
 COUNTRY_LABELS = {
     "CN": "中国",
@@ -315,14 +390,18 @@ URL_VISIBLE_BVID_CATEGORIES = PAGE_CATEGORIES | DOWNLOAD_CATEGORIES
 API_CATEGORIES = {
     "download_generate",
     "subtitle_upload",
+    "comment_upload",
     "content_analysis",
     "deep_analysis",
+    "comment_analysis",
+    "full_analysis",
     "custom_content",
     "custom_deep",
+    "custom_comment",
+    "custom_full",
     "report_save",
     "report_view",
     "job_poll",
-    "video_cover",
     "api_other",
 }
 SKIP_ANALYTICS_CATEGORIES = {"dashboard", "ops_api", "ops_event", "static_asset", "health", "logs"}
@@ -333,16 +412,49 @@ _analytics_db_ready = False
 _analytics_db_lock = threading.Lock()
 
 
+def _normalize_site_filter(value: Any) -> str:
+    site = str(value or "all").strip().lower()
+    return site if site in {"all", "cn", "en"} else "all"
+
+
+def _site_label(site: str) -> str:
+    return SITE_LABELS.get(site, "中英合并")
+
+
+def _request_host(flask_request) -> str:
+    return (getattr(flask_request, "host", "") or "").split(":", 1)[0].lower()
+
+
+def _site_from_host(host: str) -> str:
+    return SITE_HOSTS.get((host or "").split(":", 1)[0].lower(), "cn")
+
+
+def _site_matches(site: str | None, site_filter: str) -> bool:
+    if site_filter == "all":
+        return True
+    return str(site or "").strip().lower() == site_filter
+
+
 def record_client_event(flask_request, event_name: str, metadata: dict[str, Any] | None = None) -> bool:
     event_name = str(event_name or "").strip()
-    if event_name not in CLICK_EVENT_LABELS:
+    if event_name not in CLICK_EVENT_LABELS and event_name not in UI_EVENT_LABELS and event_name != "visit_start":
         return False
 
     _ensure_analytics_db()
     metadata = metadata if isinstance(metadata, dict) else {}
+    if event_name == "visit_start":
+        category, path = "visit_start", "/dashboard-event/visit_start"
+    elif event_name in UI_EVENT_LABELS:
+        reason = str(metadata.get("reason") or "").strip().lower()
+        category = f"ui_{event_name}"
+        path = f"/dashboard-event/{event_name}" + (f"/{reason}" if _UI_REASON_RE.fullmatch(reason) else "")
+    else:
+        category, path = f"click_{event_name}", f"/dashboard-event/{event_name}"
     ip_value = _client_ip(flask_request.headers, flask_request.remote_addr)
     now = datetime.now().astimezone()
     ua = flask_request.headers.get("User-Agent", "")
+    host = _request_host(flask_request)
+    site = _site_from_host(host)
     bvid = _normalize_bvid(str(metadata.get("bvid") or ""))
     analysis_id = str(metadata.get("analysis_id") or "").strip()
     if not re.fullmatch(r"[0-9a-f]{32}", analysis_id):
@@ -352,27 +464,33 @@ def record_client_event(flask_request, event_name: str, metadata: dict[str, Any]
             """
             INSERT INTO analytics_events (
                 ts, date, method, path, category, status, duration_ms, ip_hash,
-                ip_segment, user_agent_family, is_bot, referer_domain, bvid, analysis_id
+                ip_segment, user_agent_family, is_bot, site, host, referer_domain, bvid, analysis_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 now.isoformat(timespec="seconds"),
                 now.date().isoformat(),
                 "EVENT",
-                f"/ops-event/{event_name}",
-                f"click_{event_name}",
+                path,
+                category,
                 200,
                 None,
                 _ip_hash(ip_value),
                 _ip_segment(ip_value),
                 _user_agent_family(ua),
                 1 if _is_bot(ua) else 0,
+                site,
+                host,
                 _referer_domain(flask_request.headers.get("Referer", "")),
                 bvid,
                 analysis_id,
             ),
         )
+        event_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        visit_id = record_visit(conn, metadata.get("visit"), site, now, _ip_hash(ip_value), _is_bot(ua))
+        if visit_id:
+            conn.execute("UPDATE analytics_events SET visit_id=? WHERE id=?", (visit_id, event_id))
     return True
 
 
@@ -388,14 +506,16 @@ def record_request_event(flask_request, response, duration_ms: float | None = No
     analysis_id = _extract_analysis_id_from_request(flask_request, target)
     now = datetime.now().astimezone()
     ua = flask_request.headers.get("User-Agent", "")
+    host = _request_host(flask_request)
+    site = _site_from_host(host)
     with connect_state_db(STATE_DB_PATH) as conn:
         conn.execute(
             """
             INSERT INTO analytics_events (
                 ts, date, method, path, category, status, duration_ms, ip_hash,
-                ip_segment, user_agent_family, is_bot, referer_domain, bvid, analysis_id
+                ip_segment, user_agent_family, is_bot, site, host, referer_domain, bvid, analysis_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 now.isoformat(timespec="seconds"),
@@ -409,28 +529,46 @@ def record_request_event(flask_request, response, duration_ms: float | None = No
                 _ip_segment(ip_value),
                 _user_agent_family(ua),
                 1 if _is_bot(ua) else 0,
+                site,
+                host,
                 _referer_domain(flask_request.headers.get("Referer", "")),
                 bvid,
                 analysis_id,
             ),
         )
 
+        visit_id = linked_visit(conn, flask_request.cookies.get("danmu_ops_visit"), site, now, _ip_hash(ip_value))
+        if visit_id and not _is_bot(ua):
+            conn.execute("UPDATE analytics_events SET visit_id=? WHERE id=last_insert_rowid()", (visit_id,))
+
 
 def build_ops_dashboard(
     days: int = 30,
     start_date: str | None = None,
     end_date: str | None = None,
-    exclude_ips: str | list[str] | None = None,
     force_refresh: bool = False,
+    site_filter: str = "all",
+    viewer_ip: str | None = None,
 ) -> dict[str, Any]:
     date_keys = _date_keys_for_range(start_date, end_date, days)
+    site_filter = _normalize_site_filter(site_filter)
     days = len(date_keys)
     previous_date_keys = _previous_date_keys(date_keys)
-    excluded_ips = _normalize_excluded_ips(exclude_ips)
-    excluded_ip_hashes = {_ip_hash(ip_value) for ip_value in excluded_ips}
-    filter_key = ",".join(sorted(excluded_ip_hashes)) or "none"
-    cache_key = f"{OPS_DASHBOARD_CACHE_SCHEMA}:{date_keys[0]}:{date_keys[-1]}:exclude:{filter_key}"
+    try:
+        viewer_ip = str(ipaddress.ip_address(viewer_ip)) if viewer_ip else None
+    except ValueError:
+        viewer_ip = None
+    excluded_ips = {viewer_ip} if viewer_ip else set()
+    excluded_ip_hashes = {_ip_hash(viewer_ip)} if viewer_ip else set()
+    filter_key = _ip_hash(viewer_ip) if viewer_ip else "none"
+    cache_key = _dashboard_cache_key(date_keys, site_filter, viewer_ip)
     now = time.time()
+    if force_refresh:
+        recent = _read_dashboard_disk_cache(cache_key, now, ANALYTICS_FORCE_REFRESH_MIN_SECONDS)
+        if recent:
+            with _dashboard_cache_lock:
+                _dashboard_cache[cache_key] = (now, recent)
+            return recent
     if not force_refresh:
         with _dashboard_cache_lock:
             cached = _dashboard_cache.get(cache_key)
@@ -442,15 +580,16 @@ def build_ops_dashboard(
                 _dashboard_cache[cache_key] = (now, disk_cached)
             return disk_cached
 
-    current_metrics = _dashboard_metrics_for_dates(date_keys, excluded_ips, excluded_ip_hashes)
-    previous_metrics = _dashboard_metrics_for_dates(previous_date_keys, excluded_ips, excluded_ip_hashes)
+    current_metrics = _dashboard_metrics_for_dates(date_keys, excluded_ips, excluded_ip_hashes, site_filter)
+    previous_summary = _previous_period_summary(previous_date_keys, excluded_ips, excluded_ip_hashes, site_filter, filter_key)
     access = current_metrics["access"]
     events = current_metrics["events"]
     artifacts = current_metrics["artifacts"]
     jobs = current_metrics["jobs"]
     reports = current_metrics["reports"]
+    token_usage = current_metrics["token_usage"]
     daily = current_metrics["daily"]
-    previous_daily = previous_metrics["daily"]
+    previous_daily = previous_summary["daily"]
     previous_available = _period_has_data(previous_daily)
 
     kpis = _kpis(
@@ -459,7 +598,7 @@ def build_ops_dashboard(
         events,
         range_uv=access["range_uv"],
         previous_daily=previous_daily if previous_available else [],
-        previous_range_uv=previous_metrics["access"]["range_uv"] if previous_available else None,
+        previous_range_uv=previous_summary["range_uv"] if previous_available else None,
     )
     dashboard = {
         "meta": {
@@ -476,9 +615,16 @@ def build_ops_dashboard(
             "sources": [
                 "Nginx access log",
                 "SQLite artifact_records/jobs/analytics_events",
+                "SQLite llm_usage_events",
                 "reports JSON",
             ],
-            "access_log": _file_freshness(ACCESS_LOG_FILE),
+            "filters": {
+                "site": site_filter,
+                "site_label": _site_label(site_filter),
+            },
+            "access_log": _combined_access_log_freshness(site_filter),
+            "access_logs": _access_log_file_meta(site_filter),
+            "recovery": {"dates": access["recovered_dates"], "site": "cn"},
             "coverage": {
                 "artifact_start": artifacts["summary"].get("first_record_at"),
                 "artifact_end": artifacts["summary"].get("last_record_at"),
@@ -489,22 +635,22 @@ def build_ops_dashboard(
                 "report_start": reports["summary"].get("first_report_at"),
                 "report_end": reports["summary"].get("last_report_at"),
             },
-            "admin_filter": {
-                "enabled": bool(excluded_ips),
-                "ips": sorted(excluded_ips),
-            },
+            "viewer_exclusion": {"enabled": bool(viewer_ip), "ip": viewer_ip or ""},
             "notes": [
                 "PV、UV去重与日UV累计默认排除明显爬虫与命令行探测流量。",
+                "站点口径支持中文站、英文站与合并；合并 UV 按同一 IP 跨站去重。",
                 "Bot流量单列统计，不计入PV、UV、地区与用户归因。",
-                "可按管理员 IP 过滤访问日志、按钮埋点以及可关联的解析/任务/报告数据。",
+                "按当前访问看板的出口 IP 自动排除访问；换用过的旧出口 IP 无法自动识别为同一人。",
                 "地区来源基于聚合网段做近似归类，不返回完整原始 IP。",
                 "内置AI接口来自访问日志；AI任务记录来自任务表，两者覆盖起点和统计口径不同。",
-                "解析成功、AI任务记录和点击埋点按记录表上线时间覆盖，早于起点的周期不是完整历史。",
-                "按钮点击从前端埋点上线后开始累计。",
+                "解析成功总量来自 /download 200 访问日志，不受结果文件清理周期影响。",
+                "热门 BV 的解析成功优先使用解析埋点记录；解析埋点、AI任务和点击埋点按记录表上线时间覆盖，分站点统计从站点字段上线后开始准确记录。",
+                "旧按钮和任务事件没有站点字段，只进入合并口径，不硬归入中文站或英文站。",
             ],
         },
         "kpis": kpis,
         "daily": daily,
+        "sites": _site_items(access["site_daily_pv"], access["site_daily_visitors"], site_filter),
         "feature_actions": _counter_items_with_uv(
             access["feature_totals"],
             access["feature_visitors"],
@@ -539,6 +685,7 @@ def build_ops_dashboard(
             AI_ANALYSIS_PRIORITY,
         ),
         "ai_analysis_uv_trends": _visitor_trends(date_keys, access["ai_detail_uv_daily"], AI_ANALYSIS_PRIORITY),
+        "token_usage": token_usage,
         "download_breakdown": _counter_items(access["download_breakdown"]),
         "status_codes": _counter_items(access["status_codes"]),
         "api_endpoints": _api_endpoint_items(access["api_endpoints"], access["api_endpoint_errors"]),
@@ -566,9 +713,10 @@ def build_ops_dashboard(
             daily_visitor_sets=access["user_agent_visitors_daily"],
         ),
         "bot_traffic": access["bot_traffic"],
+        "seo_traffic": access["seo_traffic"],
         "top_bvids": _top_bvids(
             access["top_bvids"],
-            artifacts["top_bvids"],
+            events["download_bvids"] or artifacts["top_bvids"],
             reports["top_bvids"],
             video_meta=reports["video_meta"],
         ),
@@ -580,23 +728,153 @@ def build_ops_dashboard(
         "recent_errors": access["recent_errors"],
     }
 
+    if access["recovered_dates"]:
+        dashboard["meta"]["notes"].append(
+            "中文站 2026-09-14 至 2026-09-19 的访问日志缺档，已从站内事件记录回填请求与页面指标；"
+            "该段 UV 口径不同，Bot、带宽和访问来源不完整，边界日期仍可能偏低。"
+        )
+    with connect_state_db(STATE_DB_PATH) as conn:
+        dashboard["insights"] = build_insights(conn, date_keys[0], date_keys[-1], site_filter, excluded_ip_hashes, CLICK_EVENT_LABELS)
     with _dashboard_cache_lock:
         _dashboard_cache[cache_key] = (time.time(), dashboard)
     _write_dashboard_disk_cache(cache_key, dashboard)
     return dashboard
 
 
+def _dashboard_cache_key(date_keys: list[str], site_filter: str, viewer_ip: str | None) -> str:
+    filter_key = _ip_hash(viewer_ip) if viewer_ip else "none"
+    return f"{OPS_DASHBOARD_CACHE_SCHEMA}:{date_keys[0]}:{date_keys[-1]}:exclude:{filter_key}:site:{site_filter}"
+
+
+def _scope_cache_key(
+    days: int, start_date: str | None, end_date: str | None, site_filter: str, viewer_ip: str | None
+) -> tuple[str, list[str]]:
+    date_keys = _date_keys_for_range(start_date, end_date, days)
+    try:
+        viewer_ip = str(ipaddress.ip_address(viewer_ip)) if viewer_ip else None
+    except ValueError:
+        viewer_ip = None
+    return _dashboard_cache_key(date_keys, _normalize_site_filter(site_filter), viewer_ip), date_keys
+
+
+def cached_ops_dashboard(
+    days: int = 30,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    site_filter: str = "all",
+    viewer_ip: str | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """What the builder process saved for this view; never builds. Returns (dashboard, fresh).
+
+    An expired copy comes back with fresh=False. So does, for a rolling window, the newest copy
+    of the same window from an earlier day or another viewer address.
+    """
+    cache_key, date_keys = _scope_cache_key(days, start_date, end_date, site_filter, viewer_ip)
+    now = time.time()
+    entry = _dashboard_cache_file().get(cache_key)
+    data = entry.get("data") if isinstance(entry, dict) else None
+    if isinstance(data, dict):
+        age = now - float(entry.get("cached_at") or 0)
+        if age < ANALYTICS_CACHE_SECONDS:
+            return data, True
+        if age < ANALYTICS_STALE_SECONDS:
+            return data, False
+    if not start_date and not end_date and len(date_keys) >= SHIFTED_FALLBACK_MIN_DAYS:
+        return _shifted_dashboard_cache(cache_key, now), False
+    return None, False
+
+
+def ops_dashboard_built_at(
+    days: int = 30,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    site_filter: str = "all",
+    viewer_ip: str | None = None,
+) -> float:
+    """When this exact view was last built (epoch seconds), 0.0 if never."""
+    entry = _dashboard_cache_file().get(_scope_cache_key(days, start_date, end_date, site_filter, viewer_ip)[0])
+    return float(entry.get("cached_at") or 0) if isinstance(entry, dict) else 0.0
+
+
+def _shifted_dashboard_cache(cache_key: str, now: float) -> dict[str, Any] | None:
+    """Newest saved dashboard of the same window length and site that ends on an earlier day or was
+    built for another viewer address. Exclusion on and exclusion off never stand in for each other."""
+
+    def parts(key: str) -> tuple[str, str, tuple[str, bool], int] | None:
+        try:
+            schema, start, end, scope = key.split(":", 3)
+            _, viewer, _, site = scope.split(":", 3)
+            span = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+        except ValueError:
+            return None
+        return schema, end, (site, viewer != "none"), span
+
+    wanted = parts(cache_key)
+    if wanted is None:
+        return None
+    best: tuple[tuple[str, float], dict[str, Any]] | None = None
+    for key, entry in _dashboard_cache_file().items():
+        found = parts(key)
+        if key == cache_key or not found or not isinstance(entry, dict) or not isinstance(entry.get("data"), dict):
+            continue
+        cached_at = float(entry.get("cached_at") or 0)
+        if now - cached_at >= ANALYTICS_STALE_SECONDS:
+            continue
+        if (found[0], found[2], found[3]) != (wanted[0], wanted[2], wanted[3]) or found[1] > wanted[1]:
+            continue
+        if best is None or (found[1], cached_at) > best[0]:
+            best = ((found[1], cached_at), entry["data"])
+    return best[1] if best else None
+
+
+def _previous_period_summary(
+    previous_date_keys: list[str],
+    excluded_ips: set[str],
+    excluded_ip_hashes: set[str],
+    site_filter: str,
+    filter_key: str,
+) -> dict[str, Any]:
+    """The comparison period lies wholly in the past, so reuse it for hours instead of rescanning it on every build.
+
+    Builds run in short-lived processes, so the summary is kept on disk.
+    """
+    key = f"{OPS_DASHBOARD_CACHE_SCHEMA}:{previous_date_keys[0]}:{previous_date_keys[-1]}:exclude:{filter_key}:site:{site_filter}"
+    now = time.time()
+    try:
+        saved = json.loads(OPS_PREVIOUS_PERIOD_CACHE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        saved = {}
+    if not isinstance(saved, dict):
+        saved = {}
+    hit = saved.get(key)
+    if isinstance(hit, dict) and isinstance(hit.get("summary"), dict) and now - float(hit.get("cached_at") or 0) < PREVIOUS_PERIOD_CACHE_SECONDS:
+        return hit["summary"]
+    metrics = _dashboard_metrics_for_dates(previous_date_keys, excluded_ips, excluded_ip_hashes, site_filter)
+    # Only what the comparison needs is kept; the full metrics hold large visitor sets.
+    summary = {"daily": metrics["daily"], "range_uv": metrics["access"]["range_uv"]}
+    saved[key] = {"cached_at": now, "summary": summary}
+    newest = sorted(
+        (item for item in saved.items() if isinstance(item[1], dict)),
+        key=lambda item: float(item[1].get("cached_at") or 0),
+        reverse=True,
+    )[:8]
+    _write_state_json(OPS_PREVIOUS_PERIOD_CACHE_FILE, dict(newest))
+    return summary
+
+
 def _dashboard_metrics_for_dates(
     date_keys: list[str],
     excluded_ips: set[str],
     excluded_ip_hashes: set[str],
+    site_filter: str,
 ) -> dict[str, Any]:
-    access = _access_log_metrics(date_keys, excluded_ips)
-    events = _analytics_event_metrics(date_keys, excluded_ip_hashes)
+    access = _access_log_metrics(date_keys, excluded_ips, site_filter)
+    events = _analytics_event_metrics(date_keys, excluded_ip_hashes, site_filter)
     excluded_analysis_ids = events["excluded_analysis_ids"]
-    artifacts = _artifact_metrics(date_keys, excluded_analysis_ids)
-    jobs = _job_metrics(date_keys, excluded_analysis_ids)
-    reports = _report_metrics(date_keys, excluded_analysis_ids)
+    artifacts = _artifact_metrics(date_keys, excluded_analysis_ids, site_filter)
+    jobs = _job_metrics(date_keys, excluded_analysis_ids, site_filter)
+    reports = _report_metrics(date_keys, excluded_analysis_ids, site_filter)
+    token_usage = _llm_usage_metrics(date_keys, site_filter)
     daily = _merge_daily(
         date_keys,
         access["daily"],
@@ -604,6 +882,7 @@ def _dashboard_metrics_for_dates(
         artifacts["daily"],
         jobs["daily"],
         reports["daily"],
+        token_usage["daily"],
         {},
     )
     return {
@@ -612,6 +891,7 @@ def _dashboard_metrics_for_dates(
         "artifacts": artifacts,
         "jobs": jobs,
         "reports": reports,
+        "token_usage": token_usage,
         "daily": daily,
     }
 
@@ -619,17 +899,17 @@ def _dashboard_metrics_for_dates(
 def classify_request(method: str, path: str) -> tuple[str, str]:
     method = (method or "GET").upper()
     path = _normalize_path(path)
-    if path in {"/ops", "/ops/"}:
+    if path in {"/dashboard", "/dashboard/"} or path.startswith("/dashboard/"):
         return "dashboard", "后台看板"
-    if path == "/api/v2/ops-dashboard":
+    if path == "/api/v2/dashboard-data" or path.startswith("/api/v2/dashboard-journeys"):
         return "ops_api", "看板接口"
-    if path == "/api/v2/ops-events":
+    if path == "/api/v2/dashboard-events":
         return "ops_event", FEATURE_LABELS["ops_event"]
     if path == "/health":
         return "health", "健康检查"
     if path == "/logs":
         return "logs", "实时日志"
-    if path in {"/robots.txt", "/sitemap.xml", "/sogousiteverification.txt"} or re.fullmatch(r"/[0-9a-f]{32}\.txt", path):
+    if path in {"/robots.txt", "/sitemap.xml", "/sitemap-google.xml", "/sogousiteverification.txt"} or re.fullmatch(r"/[0-9a-f]{32}\.txt", path):
         return "seo_file", "SEO文件"
     if path == "/":
         return "page_home", FEATURE_LABELS["page_home"]
@@ -637,7 +917,7 @@ def classify_request(method: str, path: str) -> tuple[str, str]:
         return "page_result", FEATURE_LABELS["page_result"]
     if path == "/faq":
         return "page_faq", FEATURE_LABELS["page_faq"]
-    if path == "/plugin":
+    if path in {"/plugin", "/plugin/subtitle", "/plugin/comments"}:
         return "page_plugin", FEATURE_LABELS["page_plugin"]
     if method == "POST" and path == "/download":
         return "download_generate", FEATURE_LABELS["download_generate"]
@@ -650,20 +930,30 @@ def classify_request(method: str, path: str) -> tuple[str, str]:
         return "download_file", "文件下载"
     if path == "/static/plugin/bili-lite-subtitle-store-upload-1.0.2.zip":
         return "plugin_download", FEATURE_LABELS["plugin_download"]
-    if path.startswith("/static/"):
+    if path.startswith("/static/") or path.startswith("/assets/"):
         return "static_asset", FEATURE_LABELS["static_asset"]
     if path == "/favicon.ico":
         return "static_asset", FEATURE_LABELS["static_asset"]
     if method == "POST" and path == "/upload_subtitle":
         return "subtitle_upload", FEATURE_LABELS["subtitle_upload"]
+    if method == "POST" and path == "/upload_comments":
+        return "comment_upload", FEATURE_LABELS["comment_upload"]
     if method == "POST" and path == "/analyze_content":
         return "content_analysis", FEATURE_LABELS["content_analysis"]
     if method == "POST" and path == "/deep_analysis":
         return "deep_analysis", FEATURE_LABELS["deep_analysis"]
+    if method == "POST" and path == "/comment_analysis":
+        return "comment_analysis", FEATURE_LABELS["comment_analysis"]
+    if method == "POST" and path == "/full_analysis":
+        return "full_analysis", FEATURE_LABELS["full_analysis"]
     if method == "POST" and path == "/api/v2/custom-analysis/content":
         return "custom_content", FEATURE_LABELS["custom_content"]
     if method == "POST" and path == "/api/v2/custom-analysis/deep":
         return "custom_deep", FEATURE_LABELS["custom_deep"]
+    if method == "POST" and path == "/api/v2/custom-analysis/comment":
+        return "custom_comment", FEATURE_LABELS["custom_comment"]
+    if method == "POST" and path == "/api/v2/custom-analysis/full":
+        return "custom_full", FEATURE_LABELS["custom_full"]
     if path == "/api/v2/reports" and method == "POST":
         return "report_save", FEATURE_LABELS["report_save"]
     if path.startswith("/api/v2/reports/"):
@@ -689,8 +979,70 @@ def _ensure_analytics_db() -> None:
             _analytics_db_ready = True
 
 
-def _access_log_metrics(date_keys: list[str], excluded_ips: set[str] | None = None) -> dict[str, Any]:
+# The Chinese access log rotated on 2026-09-20 is missing from production.
+# Only the six fully absent dates are recovered. The boundary dates remain
+# partial until the original archive is found. Restoring that archive disables
+# this fallback automatically.
+_INCIDENT_RECOVERY_DATES = frozenset({
+    "2026-09-14", "2026-09-15", "2026-09-16",
+    "2026-09-17", "2026-09-18", "2026-09-19",
+})
+
+
+def _incident_recovery_dates(date_keys: list[str], site_filter: str) -> set[str]:
+    if _normalize_site_filter(site_filter) == "en":
+        return set()
+    archive = ACCESS_LOG_FILE.with_name(ACCESS_LOG_FILE.name + "-20260920")
+    if archive.exists() or archive.with_name(archive.name + ".gz").exists():
+        return set()
+    return set(date_keys) & _INCIDENT_RECOVERY_DATES
+
+
+def _iter_recovery_events(date_keys: set[str]):
+    if not date_keys:
+        return
+    _ensure_analytics_db()
+    placeholders = ",".join("?" for _ in date_keys)
+    with connect_state_db(STATE_DB_PATH) as conn:
+        rows = conn.execute(
+            f"""SELECT ts, date, method, path, category, status, ip_hash,
+                      ip_segment, user_agent_family, referer_domain, bvid
+               FROM analytics_events
+               WHERE site = 'cn' AND is_bot = 0 AND date IN ({placeholders})
+                 AND method IN ('GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE')
+                 AND category NOT GLOB 'click_*'""",
+            tuple(sorted(date_keys)),
+        ).fetchall()
+    for event in rows:
+        yield {
+            "date": str(event["date"]),
+            "ts": str(event["ts"] or event["date"]),
+            "method": str(event["method"] or "GET").upper(),
+            "path": str(event["path"] or "/"),
+            "status": int(event["status"] or 0),
+            "bytes": 0,
+            "ip": "",
+            "ip_hash": str(event["ip_hash"] or ""),
+            "ip_segment": str(event["ip_segment"] or ""),
+            "ua": "",
+            "user_agent_family": str(event["user_agent_family"] or ""),
+            "referer": "",
+            "referer_domain": str(event["referer_domain"] or ""),
+            "is_bot": False,
+            "bvid": str(event["bvid"] or ""),
+            "event_recovery": True,
+        }
+
+
+def _access_log_metrics(
+    date_keys: list[str],
+    excluded_ips: set[str] | None = None,
+    site_filter: str = "all",
+) -> dict[str, Any]:
+    site_filter = _normalize_site_filter(site_filter)
     excluded_ips = excluded_ips or set()
+    excluded_ip_hashes = {_ip_hash(value) for value in excluded_ips}
+    recovered_dates = _incident_recovery_dates(date_keys, site_filter)
     daily = {key: _empty_daily(key) for key in date_keys}
     date_set = set(date_keys)
     visitors: dict[str, set[str]] = defaultdict(set)
@@ -728,14 +1080,29 @@ def _access_log_metrics(date_keys: list[str], excluded_ips: set[str] | None = No
     bot_paths: Counter[str] = Counter()
     bot_daily: dict[str, Counter[str]] = defaultdict(Counter)
     bot_source_daily: dict[str, Counter[str]] = defaultdict(Counter)
+    site_daily_pv: dict[str, Counter[str]] = defaultdict(Counter)
+    site_daily_visitors: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    seo_targets: Counter[str] = Counter()
+    seo_target_daily: dict[str, Counter[str]] = defaultdict(Counter)
     recent_errors: list[dict[str, str]] = []
 
-    for path in _access_log_paths():
-        for row in _iter_access_log(path):
+    sources = _access_log_sources(site_filter)
+    if recovered_dates:
+        sources.append({"site": "cn", "event_recovery": True})
+    for source in sources:
+        rows = (_iter_recovery_events(recovered_dates) if source.get("event_recovery")
+                else _iter_access_log(source["path"], date_set))
+        for row in rows:
+            row["site"] = source["site"]
             date_key = row["date"]
             if date_key not in date_set:
                 continue
-            if row["ip"] in excluded_ips:
+            if source["site"] == "cn" and date_key in recovered_dates and not row.get("event_recovery"):
+                continue
+            if row.get("event_recovery"):
+                if row["ip_hash"] in excluded_ip_hashes:
+                    continue
+            elif row["ip"] in excluded_ips:
                 continue
             category, label = classify_request(row["method"], row["path"])
             day = daily[date_key]
@@ -761,6 +1128,13 @@ def _access_log_metrics(date_keys: list[str], excluded_ips: set[str] | None = No
                         "message": _safe_message(f"{status} {row['method']} {row['path']} · {label}"),
                     }
                 )
+                if len(recent_errors) > 2000:
+                    # Only the twelve latest are shown; scanners produce tens of thousands.
+                    recent_errors = sorted(recent_errors, key=lambda item: item["ts"], reverse=True)[:12]
+            if category == "seo_file":
+                seo_label = _seo_resource_label(row["path"])
+                seo_targets[seo_label] += 1
+                seo_target_daily[date_key][seo_label] += 1
             if category in API_CATEGORIES:
                 day["api_calls"] += 1
                 api_endpoints[label] += 1
@@ -773,7 +1147,9 @@ def _access_log_metrics(date_keys: list[str], excluded_ips: set[str] | None = No
                     day["plugin_downloads"] += 1
             is_operator_or_asset = category in SKIP_ANALYTICS_CATEGORIES or category == "seo_file"
             if not is_bot and not is_operator_or_asset:
-                visitor_key = _ip_hash(row["ip"])
+                visitor_key = row.get("ip_hash") or _ip_hash(row["ip"])
+                if category == "download_generate" and status == 200:
+                    day["parse_success"] += 1
                 if category in OPERATING_FEATURE_CATEGORIES and status < 500:
                     if category in AI_MODE_LABELS:
                         _, detail, _ = AI_MODE_LABELS[category]
@@ -800,17 +1176,19 @@ def _access_log_metrics(date_keys: list[str], excluded_ips: set[str] | None = No
                     day["pv"] += 1
                     visitors[date_key].add(visitor_key)
                     range_visitors.add(visitor_key)
-                    region_segment = _ip_segment(row["ip"])
+                    site_daily_pv[row["site"]][date_key] += 1
+                    site_daily_visitors[row["site"]][date_key].add(visitor_key)
+                    region_segment = row.get("ip_segment") or _ip_segment(row["ip"])
                     region_visitors[region_segment].add(visitor_key)
                     region_visitors_daily[date_key][region_segment].add(visitor_key)
                     top_pages[label] += 1
                     page_visitors[label].add(visitor_key)
                     page_visitors_daily[date_key][label].add(visitor_key)
-                    user_agent = _user_agent_family(row["ua"])
+                    user_agent = row.get("user_agent_family") or _user_agent_family(row["ua"])
                     top_user_agents[user_agent] += 1
                     user_agent_visitors[user_agent].add(visitor_key)
                     user_agent_visitors_daily[date_key][user_agent].add(visitor_key)
-                    referer_domain = _referer_domain(row["referer"])
+                    referer_domain = row.get("referer_domain") or _referer_domain(row["referer"])
                     if referer_domain:
                         top_referrers[referer_domain] += 1
                         referrer_visitors[referer_domain].add(visitor_key)
@@ -823,6 +1201,7 @@ def _access_log_metrics(date_keys: list[str], excluded_ips: set[str] | None = No
     return {
         "daily": daily,
         "range_uv": len(range_visitors),
+        "recovered_dates": sorted(recovered_dates),
         "feature_daily": feature_daily,
         "feature_totals": feature_totals,
         "feature_uv_daily": feature_uv_daily,
@@ -862,12 +1241,29 @@ def _access_log_metrics(date_keys: list[str], excluded_ips: set[str] | None = No
             "family_trends": _counter_trends(date_keys, bot_daily, ["AI Bot", "搜索引擎蜘蛛", "工具/脚本", "其他 Bot"]),
             "paths": _counter_items(bot_paths, 10),
         },
+        "seo_traffic": {
+            "total": sum(seo_targets.values()),
+            "targets": _counter_items(seo_targets, 10),
+            "trends": _counter_trends(
+                date_keys,
+                seo_target_daily,
+                ["robots.txt", "sitemap.xml", "sitemap-google.xml", "Sogou验证", "IndexNow Key"],
+                6,
+            ),
+        },
+        "site_daily_pv": site_daily_pv,
+        "site_daily_visitors": site_daily_visitors,
         "recent_errors": sorted(recent_errors, key=lambda item: item["ts"], reverse=True)[:12],
     }
 
 
-def _analytics_event_metrics(date_keys: list[str], excluded_ip_hashes: set[str] | None = None) -> dict[str, Any]:
+def _analytics_event_metrics(
+    date_keys: list[str],
+    excluded_ip_hashes: set[str] | None = None,
+    site_filter: str = "all",
+) -> dict[str, Any]:
     _ensure_analytics_db()
+    site_filter = _normalize_site_filter(site_filter)
     excluded_ip_hashes = excluded_ip_hashes or set()
     date_set = set(date_keys)
     daily = {key: {"button_clicks": 0} for key in date_keys}
@@ -877,50 +1273,59 @@ def _analytics_event_metrics(date_keys: list[str], excluded_ip_hashes: set[str] 
     click_visitors: dict[str, set[str]] = defaultdict(set)
     click_daily: dict[str, Counter[str]] = defaultdict(Counter)
     click_uv_daily: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    download_bvids: Counter[str] = Counter()
     event_count = 0
     excluded_analysis_ids: set[str] = set()
     with connect_state_db(STATE_DB_PATH) as conn:
+        site_clause = "" if site_filter == "all" else " AND site = ?"
+        site_params = () if site_filter == "all" else (site_filter,)
+        # Separate extrema let SQLite stop at the first eligible endpoint of its
+        # date or (site, date) index, even when the requested window is small.
+        eligible = f"FROM analytics_events WHERE is_bot = 0{site_clause}"
         coverage = conn.execute(
-            """
-            SELECT MIN(date) AS first_date, MAX(date) AS last_date
-            FROM analytics_events
-            WHERE is_bot = 0
-            """
+            f"SELECT (SELECT MIN(date) {eligible}) AS first_date,"
+            f" (SELECT MAX(date) {eligible}) AS last_date",
+            site_params + site_params,
         ).fetchone()
         rows = conn.execute(
-            """
-            SELECT date, category, status, duration_ms, ip_hash, analysis_id
+            f"""
+            SELECT date, category, status, duration_ms, ip_hash, bvid, analysis_id, site
             FROM analytics_events
             WHERE date >= ? AND date <= ?
-              AND is_bot = 0
+              AND is_bot = 0{site_clause}
             """,
-            (date_keys[0], date_keys[-1]),
-        ).fetchall()
-    for row in rows:
-        if row["date"] not in date_set:
-            continue
-        if row["ip_hash"] in excluded_ip_hashes:
-            analysis_id = str(row["analysis_id"] or "").strip()
-            if re.fullmatch(r"[0-9a-f]{32}", analysis_id):
-                excluded_analysis_ids.add(analysis_id)
-            continue
-        category = str(row["category"] or "")
-        if category.startswith("click_"):
-            label = _click_event_label(category)
-            clicks[label] += 1
-            click_daily[row["date"]][label] += 1
-            ip_hash = str(row["ip_hash"] or "")
-            if ip_hash:
-                click_visitors[label].add(ip_hash)
-                click_uv_daily[row["date"]][label].add(ip_hash)
-            daily[row["date"]]["button_clicks"] += 1
-            continue
-        value = float(row["duration_ms"] or 0)
-        if value > 0:
-            event_count += 1
-            durations.append(value)
-            label = FEATURE_LABELS.get(category, category)
-            durations_by_category[label].append(value)
+            (date_keys[0], date_keys[-1], *site_params),
+        )
+        for row in rows:
+            if row["date"] not in date_set:
+                continue
+            if row["ip_hash"] in excluded_ip_hashes:
+                analysis_id = str(row["analysis_id"] or "").strip()
+                if re.fullmatch(r"[0-9a-f]{32}", analysis_id):
+                    excluded_analysis_ids.add(analysis_id)
+                continue
+            category = str(row["category"] or "")
+            status = int(row["status"] or 0)
+            if category.startswith("click_"):
+                label = _click_event_label(category)
+                clicks[label] += 1
+                click_daily[row["date"]][label] += 1
+                ip_hash = str(row["ip_hash"] or "")
+                if ip_hash:
+                    click_visitors[label].add(ip_hash)
+                    click_uv_daily[row["date"]][label].add(ip_hash)
+                daily[row["date"]]["button_clicks"] += 1
+                continue
+            if category == "download_generate" and status == 200:
+                bvid = _normalize_bvid(str(row["bvid"] or ""))
+                if bvid:
+                    download_bvids[bvid] += 1
+            value = float(row["duration_ms"] or 0)
+            if value > 0:
+                event_count += 1
+                durations.append(value)
+                label = FEATURE_LABELS.get(category, category)
+                durations_by_category[label].append(value)
     by_category = [
         {
             "name": name,
@@ -944,6 +1349,7 @@ def _analytics_event_metrics(date_keys: list[str], excluded_ip_hashes: set[str] 
             CLICK_TREND_PRIORITY,
         ),
         "click_uv_trends": _visitor_trends(date_keys, click_uv_daily, CLICK_TREND_PRIORITY),
+        "download_bvids": download_bvids,
         "latency": {
             "events": event_count,
             "p50_ms": _percentile(durations, 50),
@@ -958,8 +1364,13 @@ def _analytics_event_metrics(date_keys: list[str], excluded_ip_hashes: set[str] 
     }
 
 
-def _artifact_metrics(date_keys: list[str], excluded_analysis_ids: set[str] | None = None) -> dict[str, Any]:
+def _artifact_metrics(
+    date_keys: list[str],
+    excluded_analysis_ids: set[str] | None = None,
+    site_filter: str = "all",
+) -> dict[str, Any]:
     _ensure_analytics_db()
+    site_filter = _normalize_site_filter(site_filter)
     excluded_analysis_ids = excluded_analysis_ids or set()
     date_set = set(date_keys)
     daily = {key: {"artifact_success": 0, "danmaku_lines": 0, "unique_bvids": 0, "subtitle_attached": 0} for key in date_keys}
@@ -971,16 +1382,20 @@ def _artifact_metrics(date_keys: list[str], excluded_analysis_ids: set[str] | No
     with connect_state_db(STATE_DB_PATH) as conn:
         rows = conn.execute(
             """
-            SELECT analysis_id, bvid, count, created_at, subtitle_filename
+            SELECT analysis_id, bvid, site, count, created_at, subtitle_filename
             FROM artifact_records
             """
         ).fetchall()
     record_times = [
         str(row["created_at"] or "")
         for row in rows
-        if str(row["analysis_id"] or "") not in excluded_analysis_ids and str(row["created_at"] or "")
+        if _site_matches(row["site"], site_filter)
+        and str(row["analysis_id"] or "") not in excluded_analysis_ids
+        and str(row["created_at"] or "")
     ]
     for row in rows:
+        if not _site_matches(row["site"], site_filter):
+            continue
         if str(row["analysis_id"] or "") in excluded_analysis_ids:
             continue
         date_key = _date_from_iso(row["created_at"])
@@ -1016,8 +1431,13 @@ def _artifact_metrics(date_keys: list[str], excluded_analysis_ids: set[str] | No
     }
 
 
-def _job_metrics(date_keys: list[str], excluded_analysis_ids: set[str] | None = None) -> dict[str, Any]:
+def _job_metrics(
+    date_keys: list[str],
+    excluded_analysis_ids: set[str] | None = None,
+    site_filter: str = "all",
+) -> dict[str, Any]:
     _ensure_analytics_db()
+    site_filter = _normalize_site_filter(site_filter)
     excluded_analysis_ids = excluded_analysis_ids or set()
     date_set = set(date_keys)
     daily = {key: {"analysis_jobs": 0, "job_succeeded": 0, "job_failed": 0} for key in date_keys}
@@ -1052,11 +1472,14 @@ def _job_metrics(date_keys: list[str], excluded_analysis_ids: set[str] | None = 
     job_times = [
         str(row["created_at"] or "")
         for row in rows
-        if str(_json_object(row["payload_json"]).get("analysis_id") or "") not in excluded_analysis_ids
+        if _site_matches(_json_object(row["payload_json"]).get("site"), site_filter)
+        and str(_json_object(row["payload_json"]).get("analysis_id") or "") not in excluded_analysis_ids
         and str(row["created_at"] or "")
     ]
     for row in rows:
         payload = _json_object(row["payload_json"])
+        if not _site_matches(payload.get("site"), site_filter):
+            continue
         if str(payload.get("analysis_id") or "") in excluded_analysis_ids:
             continue
         kind = str(row["kind"] or "unknown")
@@ -1077,6 +1500,8 @@ def _job_metrics(date_keys: list[str], excluded_analysis_ids: set[str] | None = 
                         "value": 0,
                         "content": 0,
                         "deep": 0,
+                        "comment": 0,
+                        "full": 0,
                         "succeeded": 0,
                         "failed": 0,
                         "latest_at": "",
@@ -1087,6 +1512,10 @@ def _job_metrics(date_keys: list[str], excluded_analysis_ids: set[str] | None = 
                     ai_item["content"] += 1
                 elif kind == "deep_analysis":
                     ai_item["deep"] += 1
+                elif kind == "comment_analysis":
+                    ai_item["comment"] += 1
+                elif kind == "full_analysis":
+                    ai_item["full"] += 1
                 if status == "succeeded":
                     ai_item["succeeded"] += 1
                 elif status == "failed":
@@ -1142,7 +1571,168 @@ def _job_metrics(date_keys: list[str], excluded_analysis_ids: set[str] | None = 
     }
 
 
-def _report_metrics(date_keys: list[str], excluded_analysis_ids: set[str] | None = None) -> dict[str, Any]:
+def _llm_usage_metrics(date_keys: list[str], site_filter: str = "all") -> dict[str, Any]:
+    _ensure_analytics_db()
+    site_filter = _normalize_site_filter(site_filter)
+    date_set = set(date_keys)
+    daily = {
+        key: {
+            "token_total": 0,
+            "token_prompt": 0,
+            "token_completion": 0,
+            "token_calls": 0,
+            "token_estimated": 0,
+        }
+        for key in date_keys
+    }
+    by_kind: dict[str, dict[str, int]] = defaultdict(
+        lambda: {
+            "value": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "calls": 0,
+            "estimated_tokens": 0,
+            "estimated_calls": 0,
+        }
+    )
+    by_model: dict[str, dict[str, int]] = defaultdict(
+        lambda: {
+            "value": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "calls": 0,
+            "estimated_tokens": 0,
+            "estimated_calls": 0,
+        }
+    )
+    by_model_daily: dict[tuple[str, str], dict[str, Any]] = {}
+    total_tokens = 0
+    prompt_tokens = 0
+    completion_tokens = 0
+    calls = 0
+    estimated_tokens = 0
+    estimated_calls = 0
+    first_at = ""
+    last_at = ""
+    try:
+        with connect_state_db(STATE_DB_PATH) as conn:
+            rows = conn.execute(
+                """
+                SELECT ts, date, kind, site, provider, model, prompt_tokens, completion_tokens, total_tokens, estimated
+                FROM llm_usage_events
+                WHERE date >= ? AND date <= ?
+                """,
+                (date_keys[0], date_keys[-1]),
+            ).fetchall()
+    except Exception:
+        rows = []
+    for row in rows:
+        if not _site_matches(row["site"], site_filter):
+            continue
+        date_key = str(row["date"] or "")
+        if date_key not in date_set:
+            continue
+        prompt = int(row["prompt_tokens"] or 0)
+        completion = int(row["completion_tokens"] or 0)
+        total = int(row["total_tokens"] or 0) or (prompt + completion)
+        is_estimated = bool(int(row["estimated"] or 0))
+        daily[date_key]["token_total"] += total
+        daily[date_key]["token_prompt"] += prompt
+        daily[date_key]["token_completion"] += completion
+        daily[date_key]["token_calls"] += 1
+        if is_estimated:
+            daily[date_key]["token_estimated"] += total
+
+        kind_label = _job_kind_label(str(row["kind"] or "unknown"))
+        item = by_kind[kind_label]
+        item["value"] += total
+        item["prompt_tokens"] += prompt
+        item["completion_tokens"] += completion
+        item["calls"] += 1
+        if is_estimated:
+            item["estimated_tokens"] += total
+            item["estimated_calls"] += 1
+
+        model_label = str(row["model"] or row["provider"] or "未知模型").strip() or "未知模型"
+        model_item = by_model[model_label]
+        model_item["value"] += total
+        model_item["prompt_tokens"] += prompt
+        model_item["completion_tokens"] += completion
+        model_item["calls"] += 1
+        if is_estimated:
+            model_item["estimated_tokens"] += total
+            model_item["estimated_calls"] += 1
+
+        model_daily_key = (date_key, model_label)
+        model_daily_item = by_model_daily.setdefault(
+            model_daily_key,
+            {
+                "date": date_key,
+                "model": model_label,
+                "token_total": 0,
+                "token_prompt": 0,
+                "token_completion": 0,
+                "token_calls": 0,
+                "token_estimated": 0,
+            },
+        )
+        model_daily_item["token_total"] += total
+        model_daily_item["token_prompt"] += prompt
+        model_daily_item["token_completion"] += completion
+        model_daily_item["token_calls"] += 1
+        if is_estimated:
+            model_daily_item["token_estimated"] += total
+
+        total_tokens += total
+        prompt_tokens += prompt
+        completion_tokens += completion
+        calls += 1
+        if is_estimated:
+            estimated_tokens += total
+            estimated_calls += 1
+        ts = str(row["ts"] or "")
+        if ts:
+            first_at = min(first_at, ts) if first_at else ts
+            last_at = max(last_at, ts) if last_at else ts
+
+    by_kind_rows = [
+        {"name": name, **values}
+        for name, values in by_kind.items()
+    ]
+    by_kind_rows.sort(key=lambda item: (-int(item["value"] or 0), str(item["name"] or "")))
+    by_model_rows = [
+        {"name": name, **values}
+        for name, values in by_model.items()
+    ]
+    by_model_rows.sort(key=lambda item: (-int(item["value"] or 0), str(item["name"] or "")))
+    by_model_daily_rows = list(by_model_daily.values())
+    by_model_daily_rows.sort(key=lambda item: (str(item["date"] or ""), -int(item["token_total"] or 0), str(item["model"] or "")))
+    daily_rows = [{"date": key, **daily[key]} for key in date_keys]
+    return {
+        "daily": daily,
+        "daily_rows": daily_rows,
+        "by_kind": by_kind_rows,
+        "by_model": by_model_rows,
+        "by_model_daily": by_model_daily_rows,
+        "summary": {
+            "total_tokens": total_tokens,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "calls": calls,
+            "estimated_tokens": estimated_tokens,
+            "estimated_calls": estimated_calls,
+            "first_at": first_at or None,
+            "last_at": last_at or None,
+        },
+    }
+
+
+def _report_metrics(
+    date_keys: list[str],
+    excluded_analysis_ids: set[str] | None = None,
+    site_filter: str = "all",
+) -> dict[str, Any]:
+    site_filter = _normalize_site_filter(site_filter)
     excluded_analysis_ids = excluded_analysis_ids or set()
     date_set = set(date_keys)
     daily = {key: {"reports": 0} for key in date_keys}
@@ -1155,6 +1745,8 @@ def _report_metrics(date_keys: list[str], excluded_analysis_ids: set[str] | None
     def collect_report(report: dict[str, Any] | None, archived: bool = False) -> None:
         nonlocal active_reports, archived_reports
         if not report:
+            return
+        if not _site_matches(report.get("site"), site_filter):
             return
         if str(report.get("analysis_id") or "") in excluded_analysis_ids:
             return
@@ -1205,52 +1797,6 @@ def _report_metrics(date_keys: list[str], excluded_analysis_ids: set[str] | None
     }
 
 
-def _inventory_metrics() -> dict[str, Any]:
-    downloads = _folder_inventory(DOWNLOAD_DIR)
-    csv_files = _folder_inventory(DOWNLOAD_DIR / "CSV")
-    txt_files = _folder_inventory(DOWNLOAD_DIR / "TXT")
-    reports = _folder_inventory(REPORT_DIR)
-    subtitles = _folder_inventory(SUBTITLE_DIR)
-    plugin_zip = DOWNLOAD_DIR.parent / "static" / "plugin" / "bili-lite-subtitle-store-upload-1.0.2.zip"
-    return {
-        "downloads": downloads,
-        "csv": csv_files,
-        "txt": txt_files,
-        "reports": reports,
-        "subtitles": subtitles,
-        "plugin_zip": {
-            "exists": plugin_zip.exists(),
-            "size_bytes": plugin_zip.stat().st_size if plugin_zip.exists() else 0,
-            "mtime": _mtime_iso(plugin_zip),
-        },
-    }
-
-
-def _app_log_errors(date_keys: list[str]) -> dict[str, Any]:
-    date_set = set(date_keys)
-    daily = {key: {"app_errors": 0} for key in date_keys}
-    recent: list[dict[str, str]] = []
-    if not LOG_FILE.exists():
-        return {"daily": daily, "recent": recent}
-    try:
-        with LOG_FILE.open("r", encoding="utf-8", errors="replace") as file:
-            for line in file:
-                match = APP_LOG_RE.match(line.strip())
-                if not match:
-                    continue
-                level = match.group("level").upper()
-                if level not in {"ERROR", "CRITICAL"}:
-                    continue
-                date_key = match.group("ts")[:10]
-                if date_key not in date_set:
-                    continue
-                daily[date_key]["app_errors"] += 1
-                recent.append({"ts": match.group("ts"), "message": _safe_message(match.group("message"))})
-    except OSError:
-        pass
-    return {"daily": daily, "recent": recent[-12:][::-1]}
-
-
 def _merge_daily(
     date_keys: list[str],
     access_daily: dict[str, dict[str, Any]],
@@ -1258,6 +1804,7 @@ def _merge_daily(
     artifact_daily: dict[str, dict[str, Any]],
     job_daily: dict[str, dict[str, Any]],
     report_daily: dict[str, dict[str, Any]],
+    token_daily: dict[str, dict[str, Any]],
     app_error_daily: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
@@ -1268,7 +1815,10 @@ def _merge_daily(
         row.update(artifact_daily.get(key, {}))
         row.update(job_daily.get(key, {}))
         row.update(report_daily.get(key, {}))
+        row.update(token_daily.get(key, {}))
         row.update(app_error_daily.get(key, {}))
+        if "parse_success" in access_daily.get(key, {}):
+            row["artifact_success"] = int(access_daily[key].get("parse_success") or 0)
         row["error_rate"] = round((row["errors"] / row["all_hits"] * 100), 2) if row["all_hits"] else 0
         rows.append(row)
     return rows
@@ -1294,6 +1844,7 @@ def _kpis(
         ("builtin_ai_calls", "内置AI接口"),
         ("custom_ai_calls", "自主模型"),
         ("analysis_jobs", "AI任务记录"),
+        ("token_total", "Token消耗"),
         ("reports", "分享报告"),
         ("bot_hits", "Bot流量"),
     ]
@@ -1427,6 +1978,33 @@ def _counter_items(counter: Counter[str], limit: int | None = None) -> list[dict
     return [{"name": name, "value": value} for name, value in counter.most_common(limit)]
 
 
+def _site_items(
+    site_daily_pv: dict[str, Counter[str]],
+    site_daily_visitors: dict[str, dict[str, set[str]]],
+    site_filter: str = "all",
+) -> list[dict[str, Any]]:
+    rows = []
+    for site in ("cn", "en"):
+        if site_filter != "all" and site_filter != site:
+            continue
+        daily_visitors = site_daily_visitors.get(site, {})
+        range_visitors: set[str] = set()
+        daily_uv = 0
+        for values in daily_visitors.values():
+            daily_uv += len(values)
+            range_visitors.update(values)
+        rows.append(
+            {
+                "site": site,
+                "name": SITE_LABELS[site],
+                "pv": sum(site_daily_pv.get(site, Counter()).values()),
+                "uv": len(range_visitors),
+                "daily_uv": daily_uv,
+            }
+        )
+    return rows
+
+
 def _counter_items_with_uv(
     counter: Counter[str],
     visitor_sets: dict[str, set[str]],
@@ -1512,27 +2090,6 @@ def _click_event_label(category: str) -> str:
     return CLICK_EVENT_LABELS.get(name, name or "未知按钮")
 
 
-def _normalize_excluded_ips(value: str | list[str] | None) -> set[str]:
-    if value is None:
-        return set()
-    if isinstance(value, str):
-        raw_items = re.split(r"[\s,;，；]+", value)
-    else:
-        raw_items = []
-        for item in value:
-            raw_items.extend(re.split(r"[\s,;，；]+", str(item or "")))
-    result: set[str] = set()
-    for item in raw_items:
-        text = str(item or "").strip()
-        if not text:
-            continue
-        try:
-            result.add(str(ipaddress.ip_address(text)))
-        except ValueError:
-            continue
-    return result
-
-
 def _json_object(value: Any) -> dict[str, Any]:
     try:
         data = json.loads(value or "{}")
@@ -1544,63 +2101,60 @@ def _json_object(value: Any) -> dict[str, Any]:
 def _job_model_outcome(status: str, events: list[dict[str, str]]) -> tuple[str, str]:
     status = str(status or "unknown")
     messages = [str(event.get("message") or "") for event in events]
-    attempts: list[str] = []
-    successes: list[str] = []
-    failures: list[str] = []
-    had_fallback = False
-    for message in messages:
-        if "切换备用通道" in message or "备用通道" in message or "fallback" in message.lower():
-            had_fallback = True
-        model = _extract_model_label(message)
-        if not model:
-            continue
-        if model not in attempts and ("正在调用" in message or "调用" in message):
-            attempts.append(model)
-        if "成功" in message or "已返回结果" in message:
-            successes.append(model)
-        if "失败" in message or "错误" in message or "超时" in message:
-            failures.append(model)
-            had_fallback = True
-    model_label = successes[-1] if successes else (attempts[-1] if attempts else (failures[-1] if failures else "未记录模型"))
-    if len(attempts) > 1 and successes:
-        model_label = f"{attempts[0]} → {successes[-1]}"
-        had_fallback = True
-    elif len(attempts) > 1 and not successes:
-        model_label = " → ".join(attempts[-3:])
-        had_fallback = True
+    service_label = "文本分析服务"
+    if any("自定义" in message or "自主" in message for message in messages):
+        service_label = "自主模型配置"
+    had_fallback = any(
+        "切换备用通道" in message or "备用通道" in message or "fallback" in message.lower()
+        for message in messages
+    )
+    had_failure = any("失败" in message or "错误" in message or "超时" in message for message in messages)
+    had_fallback = had_fallback or (status == "failed" and had_failure)
 
     if status == "succeeded":
-        return model_label, "兜底后成功" if had_fallback else "直接成功"
+        return service_label, "兜底后成功" if had_fallback else "直接成功"
     if status == "failed":
-        return model_label, "兜底后仍失败" if had_fallback else "失败"
+        return service_label, "兜底后仍失败" if had_fallback else "失败"
     if status == "running":
-        return model_label, "运行中"
+        return service_label, "运行中"
     if status == "queued":
-        return model_label, "排队中"
-    return model_label, _job_status_label(status)
+        return service_label, "排队中"
+    return service_label, _job_status_label(status)
 
 
-def _extract_model_label(message: str) -> str:
-    text = str(message or "")
-    match = re.search(r"文本分析服务(?:调用)?(?:成功|失败)?[:：]\s*([^/\s]+)\s*/\s*([^\s，,）)]+)", text)
-    if match:
-        return f"{match.group(1)} / {match.group(2)}"
-    match = re.search(r"模型[:：]\s*([^\s，,）)]+)", text)
-    if match:
-        return match.group(1)
-    return ""
+def _stored_video_meta(bvids: list[str]) -> dict[str, dict[str, Any]]:
+    """Titles the site already saved while parsing; avoids live lookups that Bilibili may answer with 412."""
+    stored: dict[str, dict[str, Any]] = {}
+    try:
+        with connect_state_db(STATE_DB_PATH) as conn:
+            # SQLite 3.26 on the server allows at most 999 bound parameters per statement.
+            for offset in range(0, len(bvids), 500):
+                chunk = bvids[offset:offset + 500]
+                marks = ",".join("?" for _ in chunk)
+                for row in conn.execute(f"SELECT bvid, data_json FROM video_metadata_cache WHERE bvid IN ({marks})", chunk):
+                    try:
+                        data = json.loads(row["data_json"])
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(data, dict):
+                        stored[row["bvid"]] = data
+    except Exception:
+        return {}
+    return stored
 
 
 def _video_meta_for_bvids(bvids: list[str], seed_meta: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
     cached = _read_video_meta_cache()
+    stored = _stored_video_meta(bvids)
     result: dict[str, dict[str, str]] = {}
     missing: list[str] = []
     for bvid in bvids:
         seed = seed_meta.get(bvid) or {}
         cached_item = cached.get(bvid) or {}
+        stored_item = stored.get(bvid) or {}
         item = {
-            "title": str(seed.get("title") or cached_item.get("title") or "").strip(),
-            "author": str(seed.get("author") or cached_item.get("author") or "").strip(),
+            "title": str(seed.get("title") or cached_item.get("title") or stored_item.get("title") or "").strip(),
+            "author": str(seed.get("author") or cached_item.get("author") or stored_item.get("author") or "").strip(),
             "url": f"https://www.bilibili.com/video/{bvid}",
         }
         result[bvid] = item
@@ -1690,16 +2244,57 @@ def _write_video_meta_cache(cache: dict[str, dict[str, str]]) -> None:
         return
 
 
-def _read_dashboard_disk_cache(cache_key: str, now: float) -> dict[str, Any] | None:
+_dashboard_file_memo: tuple[tuple[int, int], dict[str, Any]] | None = None
+
+
+def _dashboard_cache_file() -> dict[str, Any]:
+    """The saved dashboards, parsed once per version of the file and treated as read-only."""
+    global _dashboard_file_memo
     try:
+        stat = OPS_DASHBOARD_CACHE_FILE.stat()
+        signature = (stat.st_mtime_ns, stat.st_size)
+        memo = _dashboard_file_memo
+        if memo and memo[0] == signature:
+            return memo[1]
         cache = json.loads(OPS_DASHBOARD_CACHE_FILE.read_text(encoding="utf-8"))
     except Exception:
-        return None
+        return {}
+    if not isinstance(cache, dict):
+        return {}
+    _dashboard_file_memo = (signature, cache)
+    return cache
+
+
+def _write_state_json(path: Path, value: Any) -> None:
+    """Replace a cache file in the state directory in one step, readable by the web user."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent), delete=False) as tmp_file:
+            json.dump(value, tmp_file, ensure_ascii=False, sort_keys=True)
+            tmp_name = tmp_file.name
+        os.replace(tmp_name, path)
+        try:
+            if os.geteuid() == 0:
+                user = pwd.getpwnam("www")
+                os.chown(path, user.pw_uid, user.pw_gid)
+            os.chmod(path, 0o660)
+        except (OSError, KeyError):
+            pass
+    except Exception:
+        return
+
+
+def _read_dashboard_disk_cache(
+    cache_key: str,
+    now: float,
+    max_age_seconds: int = ANALYTICS_CACHE_SECONDS,
+) -> dict[str, Any] | None:
+    cache = _dashboard_cache_file()
     entry = cache.get(cache_key)
     if not isinstance(entry, dict):
         return None
     cached_at = float(entry.get("cached_at") or 0)
-    if now - cached_at >= ANALYTICS_CACHE_SECONDS:
+    if now - cached_at >= max_age_seconds:
         return None
     data = entry.get("data")
     return data if isinstance(data, dict) else None
@@ -1715,12 +2310,18 @@ def _write_dashboard_disk_cache(cache_key: str, dashboard: dict[str, Any]) -> No
         if not isinstance(cache, dict):
             cache = {}
         cache[cache_key] = {"cached_at": time.time(), "data": dashboard}
-        cutoff = time.time() - (ANALYTICS_CACHE_SECONDS * 4)
-        cache = {
-            key: value
-            for key, value in cache.items()
-            if isinstance(value, dict) and float(value.get("cached_at") or 0) >= cutoff
-        }
+        # Keep expired entries long enough to be served while a rebuild runs, but only the newest few.
+        cutoff = time.time() - ANALYTICS_STALE_SECONDS
+        kept = sorted(
+            (
+                (key, value)
+                for key, value in cache.items()
+                if isinstance(value, dict) and float(value.get("cached_at") or 0) >= cutoff
+            ),
+            key=lambda item: float(item[1].get("cached_at") or 0),
+            reverse=True,
+        )[:12]
+        cache = dict(kept)
         with tempfile.NamedTemporaryFile(
             "w",
             encoding="utf-8",
@@ -1741,12 +2342,43 @@ def _write_dashboard_disk_cache(cache_key: str, dashboard: dict[str, Any]) -> No
         return
 
 
-def _iter_access_log(path: Path):
+def _quick_access_log_date(line: str) -> str:
+    bracket = line.find("[")
+    separator = line.find(":", bracket + 1)
+    if bracket < 0 or separator < 0:
+        return ""
+    parts = line[bracket + 1 : separator].split("/")
+    if len(parts) != 3:
+        return ""
+    day, month_name, year = parts
+    month = ACCESS_LOG_MONTHS.get(month_name)
+    if not month or len(day) != 2 or len(year) != 4:
+        return ""
+    return f"{year}-{month}-{day}"
+
+
+_OPS_PARSE_VERSION = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+def _iter_access_log(path: Path, allowed_dates: set[str] | None = None):
+    if not path.exists() or path.stat().st_size > MAX_ACCESS_LOG_BYTES:
+        return
+    yield from iter_cached_log(path, allowed_dates, _iter_access_log_uncached,
+                               OPS_DASHBOARD_CACHE_FILE.parent / "ops_parsed_logs", _OPS_PARSE_VERSION)
+
+def _iter_access_log_uncached(path: Path, allowed_dates: set[str] | None = None):
     try:
         if not path.exists() or path.stat().st_size > MAX_ACCESS_LOG_BYTES:
             return
-        with path.open("r", encoding="utf-8", errors="replace") as file:
+        file_context = (
+            gzip.open(path, "rt", encoding="utf-8", errors="replace")
+            if path.suffix == ".gz"
+            else path.open("r", encoding="utf-8", errors="replace")
+        )
+        with file_context as file:
             for line in file:
+                quick_date = _quick_access_log_date(line)
+                if allowed_dates and quick_date and quick_date not in allowed_dates:
+                    continue
                 match = ACCESS_LOG_RE.match(line.strip())
                 if not match:
                     continue
@@ -1785,12 +2417,68 @@ def _iter_access_log(path: Path):
         return
 
 
-def _access_log_paths() -> list[Path]:
-    candidates = [ACCESS_LOG_FILE]
-    rotated = Path(f"{ACCESS_LOG_FILE}.1")
-    if rotated.exists():
-        candidates.append(rotated)
-    return [path for path in candidates if path.exists()]
+def _access_log_sources(site_filter: str = "all") -> list[dict[str, Any]]:
+    site_filter = _normalize_site_filter(site_filter)
+    base_sources = _base_access_log_sources(site_filter)
+    sources: list[dict[str, Any]] = []
+    for source in base_sources:
+        path = Path(source["path"])
+        rotation_re = re.compile(
+            # Production switched to timestamped rotations on 2026-10-24 (name-YYYYMMDD-HHMMSS[.gz]).
+            rf"^{re.escape(path.name)}(?:\.\d+|-\d{{8}}(?:-\d{{6}})?)(?:\.gz)?$"
+        )
+        rotated = sorted(
+            (
+                candidate
+                for candidate in path.parent.glob(f"{path.name}*")
+                if candidate != path and rotation_re.fullmatch(candidate.name)
+            ),
+            key=lambda candidate: candidate.name,
+            reverse=True,
+        )
+        for candidate in (path, *rotated):
+            if candidate.exists():
+                sources.append({**source, "path": candidate, "rotated": candidate != path})
+    return sources
+
+
+def _base_access_log_sources(site_filter: str = "all") -> list[dict[str, Any]]:
+    site_filter = _normalize_site_filter(site_filter)
+    sources = [
+        {"site": "cn", "label": SITE_LABELS["cn"], "path": ACCESS_LOG_FILE},
+        {"site": "en", "label": SITE_LABELS["en"], "path": EN_ACCESS_LOG_FILE},
+    ]
+    if site_filter in {"cn", "en"}:
+        sources = [source for source in sources if source["site"] == site_filter]
+    return sources
+
+
+def _access_log_file_meta(site_filter: str = "all") -> list[dict[str, Any]]:
+    items = []
+    for source in _base_access_log_sources(site_filter):
+        path = Path(source["path"])
+        items.append(
+            {
+                "site": source["site"],
+                "label": source["label"],
+                "path": str(path),
+                "exists": path.exists(),
+                "size_bytes": path.stat().st_size if path.exists() else 0,
+                "mtime": _mtime_iso(path),
+                "rotated": False,
+            }
+        )
+    return items
+
+
+def _combined_access_log_freshness(site_filter: str = "all") -> dict[str, Any]:
+    files = _access_log_file_meta(site_filter)
+    return {
+        "path": " + ".join(item["path"] for item in files),
+        "exists": any(item["exists"] for item in files),
+        "size_bytes": sum(int(item.get("size_bytes") or 0) for item in files),
+        "mtime": max((str(item.get("mtime") or "") for item in files), default=""),
+    }
 
 
 def _parse_access_time(value: str) -> datetime | None:
@@ -1807,18 +2495,6 @@ def _target_path_query(target: str) -> tuple[str, str]:
         return _normalize_path(parsed.path or "/"), parsed.query
     path, _, query = target.partition("?")
     return _normalize_path(path or "/"), query
-
-
-def _access_date_key(value: str) -> str | None:
-    value = str(value or "")
-    if len(value) < 11:
-        return None
-    day = value[:2]
-    month = ACCESS_LOG_MONTHS.get(value[3:6])
-    year = value[7:11]
-    if not month or not day.isdigit() or not year.isdigit():
-        return None
-    return f"{year}-{month}-{day}"
 
 
 def _extract_bvid_from_request(flask_request, target: str) -> str | None:
@@ -1890,45 +2566,6 @@ def _ip_segment(value: str) -> str:
     return f"{network.network_address}/{prefix}"
 
 
-def _region_items_from_segments(segments: Counter[str], limit: int = 12) -> list[dict[str, Any]]:
-    if not segments:
-        return []
-    cache = _read_ip_region_cache()
-    top_segments = segments.most_common(200)
-    missing = [
-        segment
-        for segment, _ in top_segments[:48]
-        if (
-            segment not in cache
-            or _is_placeholder_region((cache.get(segment) or {}).get("label"))
-        )
-        and _public_representative_ip(segment)
-    ][:24]
-    changed = False
-    if missing:
-        with ThreadPoolExecutor(max_workers=min(10, len(missing))) as executor:
-            futures = {executor.submit(_fetch_ip_region, _public_representative_ip(segment)): segment for segment in missing}
-            for future in as_completed(futures):
-                segment = futures[future]
-                try:
-                    label = future.result()
-                except Exception:
-                    label = ""
-                if label and not _is_placeholder_region(label):
-                    cache[segment] = {"label": label, "updated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
-                    changed = True
-    region_counts: Counter[str] = Counter()
-    for segment, count in top_segments:
-        label, did_fetch = _region_label_for_segment(segment, cache, False)
-        changed = changed or did_fetch
-        if not label or _is_placeholder_region(label):
-            continue
-        region_counts[label] += count
-    if changed:
-        _write_ip_region_cache(cache)
-    return _counter_items(region_counts, limit)
-
-
 def _region_items_from_segment_visitors(
     segment_visitors: dict[str, set[str]],
     daily_segment_visitors: dict[str, dict[str, set[str]]] | None = None,
@@ -1950,17 +2587,10 @@ def _region_items_from_segment_visitors(
     ][:24]
     changed = False
     if missing:
-        with ThreadPoolExecutor(max_workers=min(10, len(missing))) as executor:
-            futures = {executor.submit(_fetch_ip_region, _public_representative_ip(segment)): segment for segment in missing}
-            for future in as_completed(futures):
-                segment = futures[future]
-                try:
-                    label = future.result()
-                except Exception:
-                    label = ""
-                if label and not _is_placeholder_region(label):
-                    cache[segment] = {"label": label, "updated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
-                    changed = True
+        schedule_regions(missing, OPS_IP_REGION_CACHE_FILE, _read_ip_region_cache,
+                         _write_ip_region_cache, _fetch_ip_region, _public_representative_ip,
+                         lambda label: not _is_placeholder_region(label))
+
     labels_by_segment: dict[str, str] = {}
     visitors_by_region: dict[str, set[str]] = defaultdict(set)
     for segment in all_segments:
@@ -2230,10 +2860,6 @@ def _is_bot(value: str) -> bool:
     return bool(BOT_RE.search(str(value or "")))
 
 
-def _bot_family(value: str) -> str:
-    return _bot_info(value)[0]
-
-
 def _bot_info(value: str) -> tuple[str, str]:
     ua = str(value or "").lower()
     if not _contains_any(ua, ALL_BOT_TOKENS):
@@ -2253,6 +2879,21 @@ def _normalize_path(value: str) -> str:
     if path != "/" and path.endswith("/"):
         path = path.rstrip("/")
     return path
+
+
+def _seo_resource_label(path: str) -> str:
+    path = _normalize_path(path)
+    if path == "/robots.txt":
+        return "robots.txt"
+    if path == "/sitemap.xml":
+        return "sitemap.xml"
+    if path == "/sitemap-google.xml":
+        return "sitemap-google.xml"
+    if path == "/sogousiteverification.txt":
+        return "Sogou验证"
+    if re.fullmatch(r"/[0-9a-f]{32}\.txt", path):
+        return "IndexNow Key"
+    return "其他搜索资源"
 
 
 def _date_keys(days: int) -> list[str]:
@@ -2293,6 +2934,7 @@ def _empty_daily(date_key: str) -> dict[str, Any]:
         "custom_ai_calls": 0,
         "errors": 0,
         "bytes": 0,
+        "parse_success": 0,
         "artifact_success": 0,
         "danmaku_lines": 0,
         "unique_bvids": 0,
@@ -2300,6 +2942,11 @@ def _empty_daily(date_key: str) -> dict[str, Any]:
         "analysis_jobs": 0,
         "job_succeeded": 0,
         "job_failed": 0,
+        "token_total": 0,
+        "token_prompt": 0,
+        "token_completion": 0,
+        "token_calls": 0,
+        "token_estimated": 0,
         "reports": 0,
         "app_errors": 0,
         "error_rate": 0,
@@ -2397,6 +3044,7 @@ def _period_has_data(rows: list[dict[str, Any]]) -> bool:
         "builtin_ai_calls",
         "custom_ai_calls",
         "analysis_jobs",
+        "token_total",
         "reports",
         "bot_hits",
     )
@@ -2418,40 +3066,11 @@ def _clamp_days(value: int) -> int:
     return min(180, max(1, parsed))
 
 
-def _folder_inventory(path: Path) -> dict[str, Any]:
-    count = 0
-    size = 0
-    newest = ""
-    if not path.exists():
-        return {"count": 0, "size_bytes": 0, "newest_mtime": ""}
-    for root, _, files in os.walk(path):
-        for filename in files:
-            file_path = Path(root) / filename
-            try:
-                stat = file_path.stat()
-            except OSError:
-                continue
-            count += 1
-            size += stat.st_size
-            mtime = datetime.fromtimestamp(stat.st_mtime).astimezone().isoformat(timespec="seconds")
-            newest = max(newest, mtime)
-    return {"count": count, "size_bytes": size, "newest_mtime": newest}
-
-
 def _read_json(path: Path) -> dict[str, Any] | None:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
-
-
-def _file_freshness(path: Path) -> dict[str, Any]:
-    return {
-        "path": str(path),
-        "exists": path.exists(),
-        "size_bytes": path.stat().st_size if path.exists() else 0,
-        "mtime": _mtime_iso(path),
-    }
 
 
 def _mtime_iso(path: Path) -> str:
@@ -2471,6 +3090,8 @@ def _job_kind_label(value: str) -> str:
     return {
         "content_analysis": "弹幕内容分析",
         "deep_analysis": "字幕深度分析",
+        "comment_analysis": "评论联合分析",
+        "full_analysis": "全量综合分析",
     }.get(value, value or "未知任务")
 
 

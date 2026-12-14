@@ -18,10 +18,13 @@ Languages: 简体中文 · [English](README.en.md)
 - 展示弹幕密度、词云、发送日期分布和发送时间分布
 - 生成 AI 弹幕内容分析
 - 上传字幕并生成字幕深度分析
+- 上传评论做评论联合分析，或把弹幕、字幕、评论合在一起做全量综合分析
 - 保存分析结果并生成分享页链接
 - 生成分享二维码和分享卡片
 - 支持浏览器本地自定义 OpenAI-compatible API
-- 提供运营看板，用于查看访问、下载、分析任务和分享报告数据
+- 提供运营看板（`/dashboard`，口令登录），用于查看访问、下载、分析任务、分享报告和访问路径
+- 提供浏览器插件页（`/plugin`），分发字幕助手和评论导出助手
+- 默认深色主题，设置 `BILI_DANMAKU_THEME=original` 可换回原版外观
 
 ## 快速开始
 
@@ -49,7 +52,8 @@ python3 app.py
 | 项目运行目录 | 后端应用、静态资源和模板所在位置 | 使用服务器上的稳定目录 |
 | 日志路径 | 应用日志、访问日志和 worker 日志 | 放在服务器日志目录 |
 | 状态数据库 | 保存任务、统计和限流状态 | 使用可写的 SQLite 路径 |
-| 私有密钥文件 | 保存维护 token、模型 API Key 和搜索引擎提交 token | 放在服务器私有目录 |
+| 私有密钥文件 | 保存维护 token、看板口令哈希、模型 API Key 和搜索引擎提交 token | 放在服务器私有目录 |
+| 看板访问 | `BILI_DANMAKU_OPS_PASSCODE_HASH` 设置登录口令，`BILI_DANMAKU_OPS_ALLOW_IPS` 设置免口令地址 | 生成方法见 `.env.example` |
 | 模型配置文件 | 覆盖内置模型、fallback 顺序、超时和采样参数 | 放在服务器私有目录 |
 | 模型接口 | OpenAI-compatible Chat Completions endpoint、模型名和 token 上限 | 选择稳定且支持 JSON 输出的模型 |
 

@@ -186,33 +186,30 @@ class JobStore:
         cutoff = datetime.now().astimezone() - timedelta(seconds=timeout_seconds)
         cutoff_text = cutoff.isoformat(timespec="seconds")
         now = self._now()
+        stale = """status = 'running' AND (
+            (lease_expires_at IS NOT NULL AND lease_expires_at < ?)
+            OR (lease_expires_at IS NULL AND COALESCE(updated_at, started_at, created_at) < ?))"""
+        reclaimed = 0
         with connect_state_db(self.db_path) as conn:
             rows = conn.execute(
-                """
-                SELECT job_id
-                FROM jobs
-                WHERE status = 'running'
-                  AND (
-                    (lease_expires_at IS NOT NULL AND lease_expires_at < ?)
-                    OR (lease_expires_at IS NULL AND COALESCE(updated_at, started_at, created_at) < ?)
-                  )
-                """,
+                "SELECT job_id FROM jobs WHERE " + stale,
                 (now, cutoff_text),
             ).fetchall()
             job_ids = [row["job_id"] for row in rows]
             for job_id in job_ids:
                 error = {"message": "任务执行超时，已自动结束"}
-                conn.execute(
+                changed = conn.execute(
                     """
                     UPDATE jobs
                     SET status = 'failed', error_json = ?, finished_at = ?, updated_at = ?,
                         lease_token = NULL, lease_owner = NULL, lease_expires_at = NULL
-                    WHERE job_id = ?
-                    """,
-                    (json.dumps(error, ensure_ascii=False, sort_keys=True), now, now, job_id),
+                    WHERE job_id = ? AND """ + stale,
+                    (json.dumps(error, ensure_ascii=False, sort_keys=True), now, now, job_id, now, cutoff_text),
                 )
-                self._insert_event(conn, job_id, "error", error["message"], now)
-        return len(job_ids)
+                if changed.rowcount:
+                    reclaimed += 1
+                    self._insert_event(conn, job_id, "error", error["message"], now)
+        return reclaimed
 
     def recover_orphaned_running(self, hostname: str) -> int:
         self.ensure()
@@ -221,7 +218,7 @@ class JobStore:
         with connect_state_db(self.db_path) as conn:
             rows = conn.execute(
                 """
-                SELECT job_id, lease_owner
+                SELECT job_id, lease_owner, lease_token, lease_expires_at
                 FROM jobs
                 WHERE status = 'running'
                   AND lease_owner IS NOT NULL
@@ -239,18 +236,21 @@ class JobStore:
                     pid = -1
                 if self._pid_is_alive(pid):
                     continue
-                reclaimed += 1
                 error = {"message": "任务在服务重启时中断，已自动结束"}
-                conn.execute(
+                changed = conn.execute(
                     """
                     UPDATE jobs
                     SET status = 'failed', error_json = ?, finished_at = ?, updated_at = ?,
                         lease_token = NULL, lease_owner = NULL, lease_expires_at = NULL
-                    WHERE job_id = ?
+                    WHERE job_id = ? AND status = 'running' AND lease_owner = ?
+                      AND lease_token IS ? AND lease_expires_at IS ?
                     """,
-                    (json.dumps(error, ensure_ascii=False, sort_keys=True), now, now, row["job_id"]),
+                    (json.dumps(error, ensure_ascii=False, sort_keys=True), now, now, row["job_id"],
+                     owner, row["lease_token"], row["lease_expires_at"]),
                 )
-                self._insert_event(conn, row["job_id"], "error", error["message"], now)
+                if changed.rowcount:
+                    reclaimed += 1
+                    self._insert_event(conn, row["job_id"], "error", error["message"], now)
         return reclaimed
 
     def mark_running(self, job_id: str) -> None:

@@ -1,15 +1,17 @@
 User-agent: *
 Allow: /
 Disallow: /logs
-Disallow: /ops
+Disallow: /dashboard
 Disallow: /api/
-Disallow: /api/v2/ops-dashboard
-Disallow: /api/v2/ops-events
+Disallow: /api/v2/dashboard-data
+Disallow: /api/v2/dashboard-events
 Disallow: /download
 Disallow: /downloads/
 Disallow: /upload_subtitle
+Disallow: /upload_comments
 Disallow: /analyze_content
 Disallow: /deep_analysis
+Disallow: /comment_analysis
 Disallow: /subtitles/
 
 Sitemap: https://danmu.liu-qi.cn/sitemap.xml

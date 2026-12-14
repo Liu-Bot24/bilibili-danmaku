@@ -28,8 +28,11 @@ class ReportStore:
         self.persistent_dir = Path(persistent_dir) if persistent_dir is not None else self.report_dir / "persistent"
         self.config_path = self.report_dir / "config.json"
         self.cleanup_stamp_path = self.report_dir / ".last_cleanup"
+        self._ready = False
 
     def ensure(self) -> None:
+        if self._ready and self.config_path.exists():
+            return
         self.report_dir.mkdir(parents=True, exist_ok=True)
         self.archive_dir.mkdir(parents=True, exist_ok=True)
         self.persistent_dir.mkdir(parents=True, exist_ok=True)
@@ -42,6 +45,7 @@ class ReportStore:
                 os.chmod(self.config_path, 0o644)
             except Exception:
                 pass
+        self._ready = True
 
     def public_config(self) -> dict[str, Any]:
         config = self.get_config()
@@ -149,6 +153,43 @@ class ReportStore:
                 return report
             self._archive_report(path, report)
         return self._read_persistent_report(report_id)
+
+    def is_persistent(self, report_id: str) -> bool:
+        try:
+            report_id = self._normalize_report_id(report_id, required=True)
+        except ValueError:
+            return False
+        return self._persistent_report_path(report_id).is_file()
+
+    def persistent_reports(self) -> list[dict[str, Any]]:
+        """Owner-promoted showcase reports: the only result pages meant for search engines."""
+        self.ensure()
+        items = []
+        for path in sorted(self.persistent_dir.glob("*.json")):
+            report = self._read_json_file(path)
+            if not report or not REPORT_ID_RE.fullmatch(str(report.get("report_id") or "")):
+                continue
+            if path.stem != report["report_id"] or not BV_RE.fullmatch(str(report.get("bvid") or "")):
+                continue
+            items.append(
+                {
+                    "report_id": report["report_id"],
+                    "bvid": report["bvid"],
+                    "updated_at": str(report.get("updated_at") or report.get("created_at") or ""),
+                }
+            )
+        return items
+
+    def promote(self, report_id: str) -> Path:
+        """Copy an active report into the persistent showcase set (operator action)."""
+        self.ensure()
+        report_id = self._normalize_report_id(report_id, required=True)
+        report = self._read_active_report(report_id)
+        if not report:
+            raise ValueError("报告不存在或已过期")
+        target = self._persistent_report_path(report_id)
+        self._write_json_file(target, {**report, "expires_at": "", "promoted_at": self._now()})
+        return target
 
     def cleanup_if_due(self, *, force: bool = False) -> None:
         self.ensure()

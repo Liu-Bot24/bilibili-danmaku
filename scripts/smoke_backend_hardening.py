@@ -152,8 +152,12 @@ continues here
     else:
         raise AssertionError("unsupported subtitle extensions should be rejected")
 
-    orphan_download = root / "downloads" / "danmaku_BV1xx411c7mD_20000101_000000_orphan.txt"
+    orphan_download = root / "downloads" / "TXT" / "danmaku_BV1xx411c7mD_20000101_000000_orphan.txt"
+    orphan_download.parent.mkdir(parents=True, exist_ok=True)
     orphan_download.write_text("orphan", encoding="utf-8")
+    recent_download = root / "downloads" / "CSV" / "danmaku_BV1xx411c7mD_recent.csv"
+    recent_download.parent.mkdir(parents=True, exist_ok=True)
+    recent_download.write_text("recent", encoding="utf-8")
     orphan_subtitle = root / "subtitles" / "subtitle_BV1xx411c7mD_20000101_000000_orphan.txt"
     orphan_subtitle.write_text("orphan", encoding="utf-8")
     stale_tmp = root / "downloads" / ".tmp-old"
@@ -163,10 +167,13 @@ continues here
     os.utime(orphan_subtitle, (old_time, old_time))
     os.utime(stale_tmp, (old_time, old_time))
     cleanup = store.cleanup(retention_seconds=1)
-    assert_true(orphan_download.exists(), "downloads danmaku exports must not be auto-cleaned")
     assert_true(
-        cleanup["deleted_files"] >= 1 and not orphan_subtitle.exists() and not stale_tmp.exists(),
-        "old internal artifacts should be cleaned",
+        cleanup["deleted_files"] >= 2
+        and not orphan_download.exists()
+        and recent_download.exists()
+        and not orphan_subtitle.exists()
+        and not stale_tmp.exists(),
+        "expired exports and internal artifacts should be cleaned while recent exports remain",
     )
 
 
@@ -213,7 +220,9 @@ def assert_web_auth_contract() -> None:
     page = anonymous.get("/")
     html = page.get_data(as_text=True)
     assert_true("operator-secret" not in html, "operator token must not be rendered in public HTML")
-    assert_true("X-Bili-Danmaku-CSRF" in html, "frontend should use CSRF header")
+    script_url = html.split('src="/assets/', 1)[1].split('"', 1)[0]
+    script = anonymous.get("/assets/" + script_url).get_data(as_text=True)
+    assert_true("X-Bili-Danmaku-CSRF" in script, "frontend should use CSRF header")
 
     authorized = anonymous.post(
         "/api/v2/maintenance/cleanup",

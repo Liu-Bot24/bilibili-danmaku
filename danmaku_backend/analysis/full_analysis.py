@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from config import get_prompt_char_budget
 from danmaku_backend.analysis.ai_analyzer import AIAnalyzer
 from danmaku_backend.analysis.comment_analysis import CommentJointAnalysis
 from danmaku_backend.analysis.llm_client import LLMClient
+from danmaku_backend.analysis.prompt_material import compact_comments, fit_lines, split_budget
+from danmaku_backend.analysis.signals import duration_seconds, prompt_digest
 from logger import log_api, log_info, log_success
 
 
@@ -98,23 +101,15 @@ class FullComprehensiveAnalysis:
         )
 
     @staticmethod
-    def _duration_seconds(duration: str) -> int:
-        parts = [int(part) for part in str(duration or "0:00").split(":") if part.isdigit()]
-        if len(parts) == 3:
-            return parts[0] * 3600 + parts[1] * 60 + parts[2]
-        if len(parts) == 2:
-            return parts[0] * 60 + parts[1]
-        return max(parts[0], 1) if parts else 1
-
-    @staticmethod
     def build_full_prompt(
         video_info: dict[str, Any],
         subtitle_content: str,
         danmaku_samples: str,
         peak_danmaku: list[str],
-        comment_export: dict[str, Any],
+        comment_text: str,
+        digest: str = "",
     ) -> str:
-        comment_payload = CommentJointAnalysis.compact_comment_export(comment_export)
+        peaks = "\n".join(peak_danmaku) or "（无明显高峰）"
         return f"""分析一个B站视频的字幕、弹幕与评论数据，生成「全量综合分析」报告。
 
 分析目标：
@@ -130,8 +125,9 @@ class FullComprehensiveAnalysis:
 4. 建议要能用于内容复盘、后续选题、剪辑互动，不要写空泛口号。
 5. 必须返回一个完整的顶层JSON对象，顶层必须包含 full_overview、content_expansion、key_moments、user_feedback、differences_and_risks、optimization_directions 六个字段。
 6. 不允许只返回 mainline、rhythm 等子字段；不允许省略数组字段；每个数组至少给出一个有内容的条目。
+7. key_moments 的 time 必须来自字幕或弹幕中真实出现的时间；引用评论时标注点赞数。
 
-请以JSON格式返回：
+请只返回一个JSON对象：
 {{
   "full_overview": "全量概览：概括字幕、弹幕、评论共同说明的核心结论，以及它为什么值得关注",
   "content_expansion": {{
@@ -176,26 +172,22 @@ class FullComprehensiveAnalysis:
 }}
 
 视频信息：
-标题：{video_info['title']}
-UP主：{video_info['author']}
-发布时间：{video_info['publish_time']}
-分区：{video_info['type']}
-时长：{video_info['duration']}
-标签：{', '.join(video_info['tags'])}
-播放量：{video_info.get('view_count', 0)}
-弹幕量：{video_info.get('danmaku_count', 0)}
+{AIAnalyzer.video_header(video_info)}
 
-字幕内容：
+弹幕数据摘要（程序统计，可直接引用）：
+{digest or '（无）'}
+
+字幕内容（[mm:ss] 为视频内时间）：
 {subtitle_content}
 
-弹幕样本(按时间顺序)：
+高峰片段弹幕：
+{peaks}
+
+弹幕样本（按时间顺序）：
 {danmaku_samples}
 
-高峰期弹幕样本：
-{' | '.join(peak_danmaku)}
-
-评论导出JSON：
-{comment_payload}"""
+评论区（插件导出，已去除账号信息）：
+{comment_text}"""
 
     @staticmethod
     def prepare_full_request(
@@ -207,8 +199,9 @@ UP主：{video_info['author']}
         analysis_options: dict[str, Any] | None = None,
         *,
         with_logs: bool = True,
+        char_budget: int | None = None,
     ) -> dict[str, Any]:
-        video_duration = FullComprehensiveAnalysis._duration_seconds(video_info["duration"])
+        video_duration = duration_seconds(video_info, danmaku_list)
         normalized_options = AIAnalyzer.normalize_sample_options(
             analysis_options,
             max_samples_key="deep_max_samples",
@@ -221,14 +214,16 @@ UP主：{video_info['author']}
             analysis_options=normalized_options,
             with_logs=with_logs,
         )
+        budget = split_budget(char_budget, {"subtitle": 0.4, "danmaku": 0.3, "comments": 0.3})
         prompt = FullComprehensiveAnalysis.build_full_prompt(
             video_info,
-            subtitle_content,
-            danmaku_samples,
+            fit_lines(subtitle_content, budget["subtitle"], "字幕"),
+            fit_lines(danmaku_samples, budget["danmaku"], "弹幕样本"),
             peak_danmaku,
-            comment_export,
+            compact_comments(comment_export, budget["comments"]),
+            prompt_digest(danmaku_list, video_info),
         )
-        sample_count = len([line for line in danmaku_samples.splitlines() if line.strip()])
+        sample_count = len([line for line in danmaku_samples.splitlines() if line.startswith("[")])
         return {
             "prompt": prompt,
             "sample_mode": normalized_options["sample_mode"],
@@ -260,6 +255,7 @@ UP主：{video_info['author']}
             comment_export,
             analysis_options=analysis_options,
             with_logs=True,
+            char_budget=get_prompt_char_budget(),
         )
         log_info("阶段 3/4：对齐内容展开、即时反馈与复盘讨论")
         log_success("全量综合分析材料已整理完成")
